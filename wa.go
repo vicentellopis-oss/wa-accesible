@@ -72,17 +72,18 @@ type WA struct {
 	syncBusy                  bool
 	qrSeen                    chan struct{}
 
-	OnState    func(state string) // needpair, connecting, online, paired, loggedout
-	OnChats    func()
-	OnMsgs     func(chat string)
-	OnIncoming func(chat, chatName, sender, text string)
-	OnStatus   func(chat, chatName string, status int)
-	WantOnline atomic.Bool
-	OnTyping   func(chat, name string, composing, audio bool)
-	OnError    func(msg string)
-	OnCall     func(name, kind string)
-	OnCallEnd  func(name, how string)
-	OnSynced   func()
+	OnState      func(state string) // needpair, connecting, online, paired, loggedout
+	OnChats      func()
+	OnMsgs       func(chat string)
+	OnIncoming   func(chat, chatName, sender, text string)
+	OnStatusPost func(name string)
+	OnStatus     func(chat, chatName string, status int)
+	WantOnline   atomic.Bool
+	OnTyping     func(chat, name string, composing, audio bool)
+	OnError      func(msg string)
+	OnCall       func(name, kind string)
+	OnCallEnd    func(name, how string)
+	OnSynced     func()
 }
 
 type callInfo struct {
@@ -119,6 +120,9 @@ func (w *WA) Start() error {
 		}
 	}
 	w.db = db
+	w.initStatusDB()
+	w.db.Exec(`CREATE TABLE IF NOT EXISTS ibtn(chat TEXT NOT NULL, id TEXT NOT NULL, proto BLOB, PRIMARY KEY(id, chat))`)
+	w.db.Exec(`CREATE TABLE IF NOT EXISTS rcpt(id TEXT PRIMARY KEY, chat TEXT NOT NULL, rawchat TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL, ts INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`)
 	cont, err := sqlstore.New(w.ctx, "sqlite", "file:"+filepath.Join(dir, "sesion.db")+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", waLog.Noop)
 	if err != nil {
 		return err
@@ -164,7 +168,19 @@ func (w *WA) SetOpen(chat string) {
 	w.mu.Lock()
 	w.openChat = chat
 	w.mu.Unlock()
+	if chat != "" {
+		go func() {
+			defer recovered("recuperar")
+			time.Sleep(1500 * time.Millisecond)
+			w.RecoverUnsupported(chat)
+		}()
+	}
 }
+
+// sendReceipts is the user's choice (default on): tell people we read their messages (blue ticks).
+var sendReceipts atomic.Bool
+
+func init() { sendReceipts.Store(true) }
 
 func (w *WA) ClearUnread(chat string) {
 	w.db.Exec(`UPDATE chats SET unread=0 WHERE jid=?`, chat)
@@ -189,6 +205,9 @@ func (w *WA) MarkReadPhone(chat string) {
 	}
 	var ts int64
 	w.db.QueryRow(`SELECT COALESCE(MAX(ts),0) FROM msgs WHERE chat=?`, chat).Scan(&ts)
+	if sendReceipts.Load() {
+		go w.sendReadReceipts(chat)
+	}
 	go func() {
 		defer recovered("marcar leído")
 		ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
@@ -200,6 +219,45 @@ func (w *WA) MarkReadPhone(chat string) {
 		err := w.cli.SendAppState(ctx, appstate.BuildMarkChatAsRead(j, true, t, nil))
 		logCall("leído en el móvil: %s error=%v", "chat", err)
 	}()
+}
+
+// sendReadReceipts sends the blue-tick receipt for the messages of a chat received since the last one.
+func (w *WA) sendReadReceipts(chat string) {
+	defer recovered("confirmaciones de lectura")
+	rows, err := w.db.Query(`SELECT id, rawchat, sender FROM rcpt WHERE chat=? AND done=0 ORDER BY ts LIMIT 500`, chat)
+	if err != nil {
+		return
+	}
+	type item struct{ id, chat, sender string }
+	bySender := map[string][]string{}
+	var chatRaw string
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.id, &it.chat, &it.sender) == nil {
+			bySender[it.sender] = append(bySender[it.sender], it.id)
+			chatRaw = it.chat
+		}
+	}
+	rows.Close()
+	cj, err := types.ParseJID(chatRaw)
+	if err != nil {
+		return
+	}
+	for snd, ids := range bySender {
+		sj, err := types.ParseJID(snd)
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
+		err = w.cli.MarkRead(ctx, ids, time.Now(), cj, sj)
+		cancel()
+		logCall("confirmación de lectura: %d mensajes, error=%v", len(ids), err)
+		if err == nil {
+			for _, id := range ids {
+				w.db.Exec(`UPDATE rcpt SET done=1 WHERE id=?`, id)
+			}
+		}
+	}
 }
 
 func (w *WA) Close() {
@@ -440,6 +498,9 @@ func textOf(m *waE2E.Message) string {
 	case m.GetReactionMessage() != nil, m.GetProtocolMessage() != nil:
 		return ""
 	}
+	if l := interactiveLabel(m); l != "" {
+		return l
+	}
 	return "[mensaje no compatible]"
 }
 
@@ -483,12 +544,28 @@ func (w *WA) handleMessage(e *events.Message, live bool) {
 		w.learn(e.Info.Chat, e.Info.SenderAlt)
 	}
 	w.learn(e.Info.Sender, e.Info.SenderAlt)
+	if e.Info.Chat == statusJID {
+		w.handleStatus(e)
+		return
+	}
 	chat := w.canon(e.Info.Chat)
 	if skipChat(chat) {
 		return
 	}
+	if !e.Info.IsFromMe && live {
+		w.db.Exec(`INSERT OR IGNORE INTO rcpt(id,chat,rawchat,sender,ts,done) VALUES(?,?,?,?,?,0)`, e.Info.ID, chat.String(), e.Info.Chat.String(), e.Info.Sender.String(), e.Info.Timestamp.Unix())
+	}
+	if pm := e.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE && pm.GetKey() != nil {
+		w.db.Exec(`UPDATE msgs SET text='[mensaje eliminado]' WHERE chat=? AND id=?`, chat.String(), pm.GetKey().GetID())
+		w.db.Exec(`DELETE FROM ibtn WHERE chat=? AND id=?`, chat.String(), pm.GetKey().GetID())
+		if w.OnMsgs != nil {
+			w.OnMsgs(chat.String())
+		}
+		return
+	}
 	text := textOf(e.Message)
 	w.saveMedia(chat.String(), e.Info.ID, e.Message)
+	w.saveInteractive(chat.String(), e.Info.ID, e.Message)
 	if text == "" {
 		w.bump(&w.cEmpty)
 		return
@@ -564,6 +641,7 @@ func (w *WA) handleHistory(e *events.HistorySync) {
 			}
 			text := textOf(ev.Message)
 			w.saveMedia(jid.String(), ev.Info.ID, ev.Message)
+			w.saveInteractive(jid.String(), ev.Info.ID, ev.Message)
 			if text == "" {
 				continue
 			}
@@ -710,6 +788,10 @@ func (w *WA) handle(evt interface{}) {
 			w.syncNames += string(e.Name)
 		}
 		w.mu.Unlock()
+	case *events.DeleteForMe:
+		if !e.FromFullSync {
+			w.DeleteLocal(e.ChatJID.String(), e.MessageID)
+		}
 	case *events.AppStateSyncError:
 		w.mu.Lock()
 		w.cSyncErr++

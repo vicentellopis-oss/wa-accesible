@@ -10,7 +10,7 @@ Es un cliente no oficial, hecho por y para uso personal de su autor. No está af
 
 - Chats, grupos, archivados, búsqueda y chat nuevo.
 - Notas de voz (grabar, enviar y escuchar con velocidad 1x, 1,5x y 2x) y adjuntos.
-- Avisos hablados con NVDA, sin recibos de lectura (no envía los "azules").
+- Avisos hablados con NVDA. Confirmaciones de lectura (los "azules") activadas por defecto desde la 0.49; se desactivan con Ctrl+Mayús+B o con el botón de la lista de chats. Si en el móvil están desactivadas, WhatsApp las respeta.
 - Llamadas de voz (experimental).
 - Actualización con aviso, firmada.
 
@@ -30,7 +30,7 @@ Ver [PRIVACY.md](PRIVACY.md). En resumen: el programa solo habla con los servido
 
 ## Llamadas / Calls
 
-Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.47. / Voice, group and video calls, keyboard and NVDA first.
+Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.51. / Voice, group and video calls, keyboard and NVDA first.
 
 ## Code signing policy
 

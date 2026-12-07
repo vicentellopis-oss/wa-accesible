@@ -7,20 +7,21 @@ import (
 )
 
 type settings struct {
-	ReadSent    bool   `json:"leer_enviado"`
-	Sounds      bool   `json:"sonidos"`
-	StatusVoice bool   `json:"avisar_estado"`
-	FontSize    int    `json:"tamano_letra"`
-	Typing      bool   `json:"avisar_escribiendo"`
-	OnlineBG    bool   `json:"en_linea_segundo_plano"`
-	Balloon     bool   `json:"globo_segundo_plano"`
-	BGText      bool   `json:"texto_segundo_plano"`
-	NotifyV     int    `json:"modo_aviso_v"` // 0 unset, else mode+1
-	MicName     string `json:"microfono"`    // "" = Windows default
-	OutName     string `json:"salida_audio"`
-	PlaySpeed   int    `json:"velocidad_notas"` // percent, 0 = 100
-	CamName     string `json:"camara"`          // "" = first camera
-	CamFlip     bool   `json:"camara_volteada"`
+	ReadSent     bool   `json:"leer_enviado"`
+	Sounds       bool   `json:"sonidos"`
+	StatusVoice  bool   `json:"avisar_estado"`
+	FontSize     int    `json:"tamano_letra"`
+	Typing       bool   `json:"avisar_escribiendo"`
+	OnlineBG     bool   `json:"en_linea_segundo_plano"`
+	Balloon      bool   `json:"globo_segundo_plano"`
+	BGText       bool   `json:"texto_segundo_plano"`
+	NotifyV      int    `json:"modo_aviso_v"` // 0 unset, else mode+1
+	MicName      string `json:"microfono"`    // "" = Windows default
+	OutName      string `json:"salida_audio"`
+	PlaySpeed    int    `json:"velocidad_notas"` // percent, 0 = 100
+	CamName      string `json:"camara"`          // "" = first camera
+	CamFlip      bool   `json:"camara_volteada"`
+	SendReceipts bool   `json:"enviar_lecturas"`
 }
 
 func dataDir() string {
@@ -31,7 +32,7 @@ func dataDir() string {
 }
 
 func loadSettings() settings {
-	s := settings{ReadSent: true, Sounds: true, StatusVoice: false, FontSize: 11, Typing: true, Balloon: true}
+	s := settings{SendReceipts: true, ReadSent: true, Sounds: true, StatusVoice: false, FontSize: 11, Typing: true, Balloon: true}
 	if b, err := os.ReadFile(filepath.Join(dataDir(), "ajustes.json")); err == nil {
 		json.Unmarshal(b, &s)
 	}
