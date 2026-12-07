@@ -14,7 +14,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.51"
+const appVersion = "0.52"
 
 type viewKind int
 

@@ -410,19 +410,93 @@ func skipChat(j types.JID) bool {
 	return j.Server == types.BroadcastServer || j.Server == types.NewsletterServer || j.IsEmpty()
 }
 
-func (w *WA) contactName(j types.JID) string {
-	j = w.canon(j)
+// nameCands lists every id a person may be stored under: phone number and LID.
+func (w *WA) nameCands(j types.JID) []types.JID {
+	j = j.ToNonAD()
+	c := []types.JID{w.canon(j)}
+	if j != c[0] {
+		c = append(c, j)
+	}
+	if w.cli.Store.LIDs != nil {
+		switch c[0].Server {
+		case types.DefaultUserServer:
+			if l, err := w.cli.Store.LIDs.GetLIDForPN(w.ctx, c[0]); err == nil && !l.IsEmpty() {
+				c = append(c, l.ToNonAD())
+			}
+		case types.HiddenUserServer:
+			if p, err := w.cli.Store.LIDs.GetPNForLID(w.ctx, c[0]); err == nil && !p.IsEmpty() {
+				c = append(c, p.ToNonAD())
+			}
+		}
+	}
+	return c
+}
+
+// agendaName is the name from the user's address book only (never what people call themselves).
+func (w *WA) agendaName(j types.JID) string {
 	if w.cli.Store.Contacts == nil {
 		return ""
 	}
-	if ci, err := w.cli.Store.Contacts.GetContact(w.ctx, j); err == nil {
-		for _, n := range []string{ci.FullName, ci.FirstName, ci.PushName, ci.BusinessName} {
-			if n != "" {
-				return n
+	for _, c := range w.nameCands(j) {
+		if ci, err := w.cli.Store.Contacts.GetContact(w.ctx, c); err == nil {
+			for _, n := range []string{ci.FullName, ci.FirstName, ci.BusinessName} {
+				if n != "" {
+					return n
+				}
 			}
 		}
 	}
 	return ""
+}
+
+func (w *WA) contactName(j types.JID) string {
+	if w.cli.Store.Contacts == nil {
+		return ""
+	}
+	if n := w.agendaName(j); n != "" {
+		return n
+	}
+	for _, c := range w.nameCands(j) {
+		if ci, err := w.cli.Store.Contacts.GetContact(w.ctx, c); err == nil && ci.PushName != "" {
+			return ci.PushName
+		}
+	}
+	return ""
+}
+
+var lastContactRefresh atomic.Int64
+
+// refreshContacts re-reads the address book from the phone (at most every 10 minutes) and renames chats.
+func (w *WA) refreshContacts(force bool) {
+	if w.cli == nil || w.db == nil || w.cli.Store.ID == nil {
+		return
+	}
+	now := time.Now().Unix()
+	if !force && now-lastContactRefresh.Load() < 600 {
+		return
+	}
+	lastContactRefresh.Store(now)
+	go func() {
+		defer recovered("refrescar agenda")
+		for _, n := range []appstate.WAPatchName{appstate.WAPatchCriticalUnblockLow, appstate.WAPatchRegularHigh} {
+			ctx, cancel := context.WithTimeout(w.ctx, 60*time.Second)
+			err := w.cli.FetchAppState(ctx, n, false, false)
+			cancel()
+			logCall("agenda %s: error=%v", string(n), err)
+		}
+		w.fillNames()
+		if w.OnChats != nil {
+			w.OnChats()
+		}
+		if w.OnMsgs != nil {
+			w.mu.Lock()
+			oc := w.openChat
+			w.mu.Unlock()
+			if oc != "" {
+				w.OnMsgs(oc)
+			}
+		}
+	}()
 }
 
 func (w *WA) chatName(j types.JID) string {
@@ -581,7 +655,11 @@ func (w *WA) handleMessage(e *events.Message, live bool) {
 	}
 	sender := "Tú"
 	if !e.Info.IsFromMe {
-		sender = w.contactName(e.Info.Sender)
+		sender = w.agendaName(e.Info.Sender)
+		if sender == "" {
+			w.refreshContacts(false)
+			sender = w.contactName(e.Info.Sender)
+		}
 		if sender == "" {
 			sender = e.Info.PushName
 		}
@@ -589,7 +667,7 @@ func (w *WA) handleMessage(e *events.Message, live bool) {
 			if chat.Server != types.GroupServer {
 				sender = w.chatName(chat)
 			} else {
-				sender = "+" + e.Info.Sender.User
+				sender = "+" + w.canon(e.Info.Sender).User
 			}
 		}
 	}
@@ -715,8 +793,17 @@ func (w *WA) handle(evt interface{}) {
 		}
 	case *events.PairSuccess:
 		w.OnState("paired")
+	case *events.Contact, *events.PushName:
+		go func() {
+			defer recovered("nombres")
+			time.Sleep(3 * time.Second)
+			if w.fillNames() > 0 && w.OnChats != nil {
+				w.OnChats()
+			}
+		}()
 	case *events.Connected:
 		w.RefreshGroups()
+		time.AfterFunc(8*time.Second, func() { w.refreshContacts(true) })
 		go w.autoSyncArchived()
 		w.SetPresence(w.WantOnline.Load())
 		w.OnState("online")
@@ -878,7 +965,62 @@ func (w *WA) Messages(chat string) []msgRow {
 		m.FromMe = fm == 1
 		out = append(out, m)
 	}
+	rows.Close()
+	w.fixSenders(chat, out)
 	return out
+}
+
+// fixSenders replaces stored phone numbers or old self-names with the current address-book name.
+func (w *WA) fixSenders(chat string, rows []msgRow) {
+	if w.cli == nil {
+		return
+	}
+	cj, err := types.ParseJID(chat)
+	if err != nil {
+		return
+	}
+	cache := map[string]string{}
+	var chatN string
+	for i := range rows {
+		r := &rows[i]
+		if r.FromMe {
+			continue
+		}
+		if cj.Server != types.GroupServer {
+			if chatN == "" {
+				chatN = w.chatName(cj)
+			}
+			if chatN != "" {
+				r.Sender = chatN
+			}
+			continue
+		}
+		s := r.Sender
+		if !strings.HasPrefix(s, "+") || len(s) < 6 {
+			continue
+		}
+		if v, ok := cache[s]; ok {
+			if v != "" {
+				r.Sender = v
+			}
+			continue
+		}
+		d := s[1:]
+		nm := w.agendaName(types.NewJID(d, types.DefaultUserServer))
+		if nm == "" {
+			nm = w.agendaName(types.NewJID(d, types.HiddenUserServer))
+		}
+		if nm == "" {
+			nm = w.contactName(types.NewJID(d, types.DefaultUserServer))
+		}
+		if nm == "" {
+			nm = w.contactName(types.NewJID(d, types.HiddenUserServer))
+		}
+		cache[s] = nm
+		if nm != "" {
+			r.Sender = nm
+		}
+	}
 }
 
 func statusWord(s int) string {
@@ -1277,6 +1419,25 @@ func (w *WA) fillNames() int {
 			if j, e := types.ParseJID(s); e == nil && j.Server != types.GroupServer {
 				if nm := w.contactName(j); nm != "" {
 					w.db.Exec(`UPDATE chats SET name=? WHERE jid=?`, nm, s)
+					n++
+				}
+			}
+		}
+	}
+	rows2, err := w.db.Query(`SELECT jid,name FROM chats WHERE jid NOT LIKE '%@g.us'`)
+	if err == nil {
+		type cn struct{ jid, name string }
+		var all []cn
+		for rows2.Next() {
+			var x cn
+			rows2.Scan(&x.jid, &x.name)
+			all = append(all, x)
+		}
+		rows2.Close()
+		for _, x := range all {
+			if j, e := types.ParseJID(x.jid); e == nil {
+				if nm := w.agendaName(j); nm != "" && nm != x.name {
+					w.db.Exec(`UPDATE chats SET name=? WHERE jid=?`, nm, x.jid)
 					n++
 				}
 			}
