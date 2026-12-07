@@ -1,0 +1,1959 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lxn/walk"
+	. "github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
+)
+
+const appVersion = "0.44"
+
+type viewKind int
+
+const (
+	vPair viewKind = iota
+	vList
+	vChat
+)
+
+type chatModel struct {
+	walk.ListModelBase
+	rows []chatRow
+}
+
+func (m *chatModel) ItemCount() int { return len(m.rows) }
+func (m *chatModel) Value(i int) interface{} {
+	c := m.rows[i]
+	n := c.Name
+	if c.Archived {
+		n += ", archivado"
+	}
+	if c.Pinned {
+		n += ", fijado"
+	}
+	if c.Muted {
+		n += ", silenciado"
+	}
+	if c.Unread > 0 {
+		return fmt.Sprintf("%s, %d sin leer", n, c.Unread)
+	}
+	return n
+}
+
+type msgModel struct {
+	walk.ListModelBase
+	lines []string
+}
+
+func (m *msgModel) ItemCount() int          { return len(m.lines) }
+func (m *msgModel) Value(i int) interface{} { return m.lines[i] }
+
+func spell(code string) string {
+	var p []string
+	for _, r := range code {
+		if r == '-' {
+			p = append(p, "guion")
+		} else {
+			p = append(p, string(r))
+		}
+	}
+	return strings.Join(p, ", ")
+}
+
+func main() {
+	updatedTo := ""
+	startHidden := false
+	for _, a := range os.Args[1:] {
+		if a == "--fondo" {
+			startHidden = true
+		}
+		if strings.HasPrefix(a, "--actualizado=") {
+			updatedTo = strings.TrimPrefix(a, "--actualizado=")
+		}
+	}
+	initSpeech()
+	setupCrash()
+	if lastCrash != "" {
+		speak("La última vez se cerró por un error. Mira crash.log")
+	}
+	if !acquireSingleInstance(updatedTo != "") {
+		if !signalExisting() {
+			speak("WhatsApp accesible ya está abierto")
+		}
+		return
+	}
+	cfg := loadSettings()
+	micWanted, outWanted = cfg.MicName, cfg.OutName
+	quitting, hidden := false, startHidden
+	hotkeyNames := []string{}
+	var ni *walk.NotifyIcon
+	wa := &WA{}
+
+	var mw *walk.MainWindow
+	var chatLB, msgLB *walk.ListBox
+	var input, phoneEdit, codeEdit *walk.LineEdit
+	var status, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl *walk.Label
+	var callBtn *walk.PushButton
+	var sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn *walk.PushButton
+	cm := &chatModel{}
+	mm := &msgModel{}
+	var clear *time.Timer
+	pendingUpdate, pendingVersion := "", ""
+	autoOnOpen := false
+	var curRows []msgRow
+	var replyTo *msgRow
+	var sepRid int64
+	var quitFn func()
+	var applyFont func()
+	var installNow func()
+	var syncArch func()
+	var pickMic func()
+	var pickOut func()
+	var toggleArchivedView func()
+	var archiveChat func(jid, name string, archive bool)
+	archivedView := false
+	var newChat func()
+	var showMembers func()
+	var pickAttach func(title, filter string)
+	var attachMenu func()
+	var updatePresence func()
+	recState := 0 // 0 none, 1 recording, 2 recorded (waiting for send/discard)
+	var recWav, recOgg []byte
+	recSecs := 0
+	attPath := ""
+	playing := false
+	var voiceSrc []byte
+	var voiceT0 time.Time
+	var voiceOff float64
+	voiceGen := 0
+	speedPct := func() int {
+		if cfg.PlaySpeed < 100 {
+			return 100
+		}
+		return cfg.PlaySpeed
+	}
+	speedText := func(p int) string {
+		switch p {
+		case 150:
+			return "Velocidad rápida, una vez y media"
+		case 200:
+			return "Velocidad muy rápida, el doble"
+		}
+		return "Velocidad normal"
+	}
+	var speedBtn *walk.PushButton
+	var toggleSpeed func()
+	fileAudio := false
+	pending := false
+	sepLabel := ""
+	openUnread := 0
+	bgCount := 0
+	var bgWho []string
+	bgReset := func() { bgCount = 0; bgWho = nil }
+	view := vList
+	curChat, curName := "", ""
+	online := false
+	var lastCode string
+
+	ui := func(f func()) { mw.Synchronize(f) }
+	say := func(s string) {
+		status.SetText(s)
+		if clear != nil {
+			clear.Stop()
+		}
+		clear = time.AfterFunc(4*time.Second, func() { ui(func() { status.SetText("") }) })
+	}
+	sayVoice := func(s string) { say(s); speak(s) }
+
+	tryApplyHook := func() {}
+	setView := func(v viewKind) {
+		view = v
+		pair := v == vPair
+		list := v == vList
+		ch := v == vChat
+		pairLbl.SetVisible(pair)
+		phoneLbl.SetVisible(pair)
+		phoneEdit.SetVisible(pair)
+		pairBtn.SetVisible(pair)
+		codeLbl.SetVisible(pair && lastCode != "")
+		codeEdit.SetVisible(pair && lastCode != "")
+		chatsLbl.SetVisible(list)
+		chatLB.SetVisible(list)
+		newBtn.SetVisible(list)
+		arcBtn.SetVisible(list)
+		syncBtn.SetVisible(list)
+		updBtn.SetVisible(list && pendingUpdate != "")
+		msgsLbl.SetVisible(ch)
+		msgLB.SetVisible(ch)
+		inLbl.SetVisible(ch)
+		input.SetVisible(ch)
+		sendBtn.SetVisible(ch)
+		attBtn.SetVisible(ch)
+		speedBtn.SetVisible(ch)
+		speedBtn.SetText(map[int]string{100: "Velocidad normal", 150: "Velocidad rápida", 200: "Velocidad muy rápida"}[speedPct()])
+		callBtn.SetVisible(ch && !strings.HasSuffix(curChat, "@g.us"))
+		memBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
+	}
+	refreshChats := func() {
+		sel := ""
+		if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+			sel = cm.rows[i].JID
+		}
+		cm.rows = nil
+		for _, r := range wa.Chats() {
+			if r.Archived == archivedView {
+				cm.rows = append(cm.rows, r)
+			}
+		}
+		cm.PublishItemsReset()
+		idx := 0
+		for i, r := range cm.rows {
+			if r.JID == sel {
+				idx = i
+			}
+		}
+		if len(cm.rows) > 0 {
+			chatLB.SetCurrentIndex(idx)
+		}
+	}
+	sepIndex := func() int {
+		for i, r := range curRows {
+			if r.Sep {
+				return i
+			}
+		}
+		return -1
+	}
+	refreshMsgs := func(first bool) {
+		if curChat == "" {
+			return
+		}
+		rows := wa.Messages(curChat)
+		if first {
+			sepRid, sepLabel = 0, ""
+			pending = false
+			if openUnread > 0 {
+				cnt := 0
+				for i := len(rows) - 1; i >= 0; i-- {
+					if !rows[i].FromMe {
+						cnt++
+						sepRid = rows[i].RID
+						if cnt == openUnread {
+							break
+						}
+					}
+				}
+				pending = sepRid != 0
+				if pending {
+					sepLabel = fmt.Sprintf("%d mensajes no leídos", cnt)
+					if cnt == 1 {
+						sepLabel = "1 mensaje no leído"
+					}
+				}
+			}
+		}
+		out := make([]msgRow, 0, len(rows)+1)
+		if sepRid != 0 {
+			done := false
+			for _, r := range rows {
+				if !done && r.RID >= sepRid {
+					out = append(out, msgRow{Sep: true, Text: sepLabel})
+					done = true
+				}
+				out = append(out, r)
+			}
+		} else {
+			out = rows
+		}
+		newLines := make([]string, len(out))
+		for i, r := range out {
+			newLines[i] = r.Line()
+		}
+		oldLines := mm.lines
+		oldRows := curRows
+		cur := msgLB.CurrentIndex()
+		curRows = out
+		if !first && len(oldLines) > 0 && len(newLines) >= len(oldLines) {
+			// Same list with items added at the end and/or lines changed in place:
+			// touch only those items so the selection and scroll stay exactly where they are.
+			same := true
+			for i := range oldRows {
+				if oldRows[i].ID != out[i].ID || oldRows[i].Sep != out[i].Sep {
+					same = false
+					break
+				}
+			}
+			if same {
+				mm.lines = newLines
+				for i := range oldLines {
+					if oldLines[i] != newLines[i] {
+						mm.PublishItemChanged(i)
+					}
+				}
+				if len(newLines) > len(oldLines) {
+					mm.PublishItemsInserted(len(oldLines), len(newLines)-1)
+				}
+				if cur >= 0 && msgLB.CurrentIndex() != cur {
+					msgLB.SetCurrentIndex(cur)
+				}
+				return
+			}
+		}
+		mm.lines = newLines
+		mm.PublishItemsReset()
+		n := len(newLines)
+		if n == 0 {
+			return
+		}
+		if first {
+			if si := sepIndex(); si >= 0 {
+				msgLB.SetCurrentIndex(si)
+			} else {
+				msgLB.SetCurrentIndex(n - 1)
+			}
+			return
+		}
+		// Rebuilt (a message was removed): put the selection back on the same message.
+		idx := n - 1
+		if cur >= 0 && cur < len(oldRows) {
+			for i, r := range out {
+				if r.ID != "" && r.ID == oldRows[cur].ID {
+					idx = i
+					break
+				}
+			}
+			if oldRows[cur].Sep {
+				if si := sepIndex(); si >= 0 {
+					idx = si
+				}
+			}
+		}
+		msgLB.SetCurrentIndex(idx)
+	}
+	stopAudio := func() {
+		if playing {
+			if fileAudio {
+				mciStopFile()
+				fileAudio = false
+			} else {
+				stopVoice()
+			}
+			playing = false
+		}
+	}
+	discardRec := func() {
+		if recState == 1 {
+			recCancel()
+		}
+		recState, recWav, recOgg, recSecs = 0, nil, nil, 0
+		attPath = ""
+	}
+	startRec := func() {
+		stopAudio()
+		recState = 1
+		sayVoice("Grabando. Habla. Ctrl R o Intro para parar, Escape para cancelar")
+		time.AfterFunc(1700*time.Millisecond, func() {
+			ui(func() {
+				if recState != 1 {
+					return
+				}
+				if err := recStart(); err != nil {
+					recState = 0
+					sayVoice("No he podido usar el micrófono. " + err.Error())
+					say(err.Error())
+				}
+			})
+		})
+	}
+	stopRec := func() {
+		w, err := recStop()
+		if err != nil {
+			recState = 0
+			sayVoice("No se ha grabado nada")
+			return
+		}
+		if wavPeak(w) < 40 {
+			recState = 0
+			sayVoice("La grabación está en silencio. Revisa que el micrófono por defecto sea el correcto y en Configuración de Windows, Privacidad, Micrófono, que las aplicaciones de escritorio tengan permiso")
+			return
+		}
+		o, secs, err := wavToOgg(w)
+		if err != nil {
+			recState = 0
+			sayVoice("No se ha grabado nada, o es demasiado corto")
+			return
+		}
+		recWav, recOgg, recSecs = w, o, secs
+		recState = 2
+		sayVoice(fmt.Sprintf("Grabado, %d segundos. Intro envía, Espacio escucha, Escape descarta", secs))
+	}
+	// enterAction handles Intro/Espacio while a recording is in progress or waiting. It reports whether it used the key.
+	enterAction := func(space bool) bool {
+		switch recState {
+		case 3:
+			if space {
+				return true
+			}
+			cap := strings.TrimSpace(input.Text())
+			wa.SendFile(curChat, attPath, cap)
+			input.SetText("")
+			discardRec()
+			sayVoice("Enviando archivo")
+			return true
+		case 1:
+			if !space {
+				stopRec()
+			}
+			return true
+		case 2:
+			if space {
+				if !playVoice(recWav) {
+					sayVoice("Windows no ha podido reproducir el audio")
+				}
+				return true
+			}
+			wa.SendVoice(curChat, recOgg, recSecs)
+			discardRec()
+			sayVoice("Nota de voz enviada")
+			return true
+		}
+		return false
+	}
+	allFilter := "Todos los archivos (*.*)|*.*|Imágenes (*.jpg;*.png;*.gif;*.webp)|*.jpg;*.jpeg;*.png;*.gif;*.webp|Audio (*.mp3;*.m4a;*.ogg;*.wav)|*.mp3;*.m4a;*.ogg;*.wav;*.aac|Documentos (*.pdf;*.doc*;*.xls*;*.txt)|*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt"
+	pickAttach = func(title, filter string) {
+		dlg := new(walk.FileDialog)
+		dlg.Title = title
+		dlg.Filter = filter
+		if ok, err := dlg.ShowOpen(mw); err != nil || !ok {
+			sayVoice("Cancelado")
+			input.SetFocus()
+			return
+		}
+		st, err := os.Stat(dlg.FilePath)
+		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > 100<<20 {
+			sayVoice("Ese archivo no se puede enviar: vacío o de más de 100 megas")
+			input.SetFocus()
+			return
+		}
+		attPath = dlg.FilePath
+		recState = 3
+		cap := strings.TrimSpace(input.Text())
+		extra := "Sin subtítulo. Si quieres uno, escríbelo en el cuadro de mensaje."
+		if cap != "" {
+			extra = "Subtítulo: " + cap + "."
+		}
+		sayVoice(filepath.Base(attPath) + ", " + sizeStr(uint64(st.Size())) + ". " + extra + " Intro envía, Escape cancela")
+		input.SetFocus()
+	}
+	attachMenu = func() {
+		if view != vChat {
+			return
+		}
+		if recState != 0 {
+			discardRec()
+		}
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		choice := -1
+		items := []string{"Documento", "Foto o vídeo", "Audio", "Grabar nota de voz", "Elegir micrófono", "Elegir salida de audio"}
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Adjuntar", MinSize: Size{Width: 300, Height: 220},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: items, Accessibility: Accessibility{Name: "Adjuntar"},
+					OnItemActivated: func() { choice = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		switch choice {
+		case 0:
+			pickAttach("Elegir documento", "Todos los archivos (*.*)|*.*|Documentos (*.pdf;*.doc*;*.xls*;*.txt)|*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.txt")
+		case 1:
+			pickAttach("Elegir foto o vídeo", "Fotos y vídeos|*.jpg;*.jpeg;*.png;*.gif;*.webp;*.mp4;*.mov;*.3gp;*.mkv|Todos los archivos (*.*)|*.*")
+		case 2:
+			pickAttach("Elegir audio", "Audio|*.mp3;*.m4a;*.ogg;*.opus;*.wav;*.aac;*.wma|Todos los archivos (*.*)|*.*")
+		case 3:
+			startRec()
+		case 4:
+			pickMic()
+			input.SetFocus()
+		case 5:
+			pickOut()
+			input.SetFocus()
+		default:
+			sayVoice("Cancelado")
+			input.SetFocus()
+		}
+	}
+	playRow := func() {
+		i := msgLB.CurrentIndex()
+		if i < 0 || i >= len(curRows) || curRows[i].Sep {
+			return
+		}
+		r := curRows[i]
+		kind := wa.MediaKind(r.ID)
+		if kind == "" {
+			if strings.HasPrefix(r.Text, "[nota de voz") || strings.HasPrefix(r.Text, "[audio") {
+				sayVoice("No se puede reproducir: este audio llegó antes de que la aplicación guardara los audios, y WhatsApp ya no permite descargarlo desde aquí. Los audios nuevos sí se reproducen")
+			} else if strings.HasPrefix(r.Text, "[") {
+				sayVoice("Este archivo llegó antes de poder guardarse y no se puede abrir")
+			} else {
+				sayVoice("Este mensaje es solo texto, no tiene audio ni archivo")
+			}
+			return
+		}
+		if kind != "audio" {
+			chat := curChat
+			sayVoice("Descargando")
+			go func() {
+				data, mt, name, err := wa.MediaBytes(r.ID)
+				var path string
+				if err == nil {
+					path, err = saveReceived(data, mt, name, kind, r.ID)
+				}
+				ui(func() {
+					if err != nil {
+						sayVoice("No he podido abrir el archivo. " + err.Error())
+						say(err.Error())
+						return
+					}
+					if curChat != chat {
+						return
+					}
+					sayVoice("Guardado en " + filepath.Dir(path) + ". Abriendo " + filepath.Base(path))
+					if oerr := openFile(path); oerr != nil {
+						sayVoice("Windows no ha podido abrirlo: " + oerr.Error())
+					}
+				})
+			}()
+			return
+		}
+		if playing {
+			stopAudio()
+			say("Detenido")
+			return
+		}
+		chat := curChat
+		sayVoice("Cargando nota de voz")
+		go func() {
+			data, mime, _, err := wa.MediaBytes(r.ID)
+			var wv []byte
+			secs := 0
+			isOgg := len(data) > 4 && string(data[:4]) == "OggS"
+			isWav := len(data) > 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE"
+			var wvPlay []byte
+			if err == nil && isOgg {
+				wv, secs, err = oggToWAV(data)
+				if err == nil {
+					wvPlay = stretchWAV(wv, float64(speedPct())/100, 0)
+					secs = secs * 100 / speedPct()
+				}
+				if err != nil {
+					err = fmt.Errorf("Ogg no compatible, solo se admite Opus (%s): %v", mime, err)
+				}
+			}
+			ext := ""
+			if err == nil && !isOgg && !isWav {
+				ext = audioExt(data, mime)
+			}
+			ui(func() {
+				if err != nil {
+					sayVoice("No he podido reproducir el audio. " + err.Error())
+					say(err.Error())
+					return
+				}
+				if curChat != chat {
+					return
+				}
+				if isOgg || isWav {
+					buf := data
+					voiceSrc = nil
+					if isOgg {
+						buf = wvPlay
+						voiceSrc = wv
+					}
+					if !playVoice(buf) {
+						sayVoice("Windows no ha podido reproducir el audio. Revisa la salida de sonido")
+						return
+					}
+					playing = true
+					voiceGen++
+					gen := voiceGen
+					voiceT0, voiceOff = time.Now(), 0
+					if isWav {
+						secs = len(data) / 32000
+					}
+					time.AfterFunc(time.Duration(secs+1)*time.Second, func() {
+						ui(func() {
+							if gen == voiceGen {
+								playing = false
+							}
+						})
+					})
+					return
+				}
+				path := filepath.Join(dataDir(), "audio"+ext)
+				if werr := os.WriteFile(path, data, 0o600); werr != nil {
+					sayVoice("No he podido guardar el audio: " + werr.Error())
+					return
+				}
+				if perr := mciPlayFile(path); perr != nil {
+					sayVoice("Windows no puede reproducir este formato, " + mime + ". " + perr.Error())
+					say(perr.Error())
+					return
+				}
+				playing = true
+				fileAudio = true
+				go func() {
+					for i := 0; i < 7200; i++ {
+						time.Sleep(700 * time.Millisecond)
+						if mciFileMode() != "playing" {
+							break
+						}
+					}
+					ui(func() {
+						playing = false
+						fileAudio = false
+						mciStopFile()
+						os.Remove(path)
+					})
+				}()
+			})
+		}()
+	}
+	var openChatRow func(c chatRow)
+	openChat := func() {
+		i := chatLB.CurrentIndex()
+		if i < 0 || i >= len(cm.rows) {
+			return
+		}
+		openChatRow(cm.rows[i])
+	}
+	openChatRow = func(c chatRow) {
+		curChat, curName = c.JID, c.Name
+		replyTo = nil
+		openUnread = c.Unread
+		bgReset()
+		wa.SetOpen(curChat)
+		name := "Escribir mensaje a " + c.Name
+		input.Accessibility().SetName(name)
+		inLbl.SetText(name)
+		inLbl.Accessibility().SetName(name)
+		msgsLbl.SetText("Mensajes de " + c.Name)
+		msgsLbl.Accessibility().SetName("Mensajes de " + c.Name)
+		mw.SetTitle("Chat con " + c.Name)
+		input.SetText("")
+		setView(vChat)
+		refreshMsgs(true)
+		if !pending {
+			wa.ClearUnread(curChat)
+		}
+		refreshChats()
+		if pending {
+			msgLB.SetFocus()
+		} else {
+			input.SetFocus()
+		}
+	}
+	newChat = func() {
+		if view != vList {
+			return
+		}
+		var dlg *walk.Dialog
+		var qe *walk.LineEdit
+		var lb *walk.ListBox
+		var okBtn, cancelBtn *walk.PushButton
+		rm := &chatModel{}
+		var chosen *chatRow
+		update := func() {
+			q := qe.Text()
+			res := wa.Search(q)
+			if d := digitsOnly(q); len(d) >= 8 {
+				res = append([]chatRow{{JID: "num:" + d, Name: "Escribir al número +" + d}}, res...)
+			}
+			rm.rows = res
+			rm.PublishItemsReset()
+			if len(res) > 0 {
+				lb.SetCurrentIndex(0)
+			}
+		}
+		choose := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(rm.rows) {
+				speak("Sin resultados")
+				return
+			}
+			c := rm.rows[i]
+			if strings.HasPrefix(c.JID, "num:") {
+				sayVoice("Comprobando el número")
+				r, err := wa.ResolveNumber(strings.TrimPrefix(c.JID, "num:"))
+				if err != nil {
+					sayVoice(err.Error())
+					qe.SetFocus()
+					return
+				}
+				c = r
+			}
+			chosen = &c
+			dlg.Accept()
+		}
+		err := Dialog{
+			AssignTo: &dlg, Title: "Nuevo chat o buscar", MinSize: Size{Width: 420, Height: 320},
+			DefaultButton: &okBtn, CancelButton: &cancelBtn,
+			Layout: VBox{},
+			Children: []Widget{
+				Label{Text: "Escribe un nombre para buscar, o un número con prefijo de país"},
+				LineEdit{AssignTo: &qe, Accessibility: Accessibility{Name: "Buscar por nombre, o escribir un número con prefijo de país"},
+					OnTextChanged: func() { update() }},
+				ListBox{AssignTo: &lb, Model: rm, Accessibility: Accessibility{Name: "Resultados"}, OnItemActivated: func() { choose() }},
+				PushButton{AssignTo: &okBtn, Text: "Abrir chat", Accessibility: Accessibility{Name: "Abrir chat"}, OnClicked: func() { choose() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Create(mw)
+		if err != nil {
+			sayVoice("No he podido abrir la búsqueda")
+			return
+		}
+		muteEnter(qe.Handle())
+		qe.KeyDown().Attach(func(k walk.Key) {
+			if k == walk.KeyReturn {
+				if len(rm.rows) == 1 {
+					choose()
+				} else if len(rm.rows) > 1 {
+					lb.SetFocus()
+					speak(fmt.Sprintf("%d resultados", len(rm.rows)))
+				} else {
+					speak("Sin resultados")
+				}
+			}
+		})
+		update()
+		qe.SetFocus()
+		dlg.Run()
+		if chosen == nil {
+			chatLB.SetFocus()
+			return
+		}
+		c := *chosen
+		for _, r := range cm.rows {
+			if r.JID == c.JID {
+				c = r
+			}
+		}
+		openChatRow(c)
+	}
+	showMembers = func() {
+		if view != vChat || !strings.HasSuffix(curChat, "@g.us") {
+			return
+		}
+		sayVoice("Cargando miembros")
+		chat := curChat
+		go func() {
+			name, mem, err := wa.GroupMembers(chat)
+			ui(func() {
+				if err != nil {
+					sayVoice(err.Error())
+					return
+				}
+				var dlg *walk.Dialog
+				var cancelBtn *walk.PushButton
+				sayVoice(fmt.Sprintf("%d miembros", len(mem)))
+				_, _ = Dialog{
+					AssignTo: &dlg, Title: "Miembros de " + name, MinSize: Size{Width: 360, Height: 320},
+					CancelButton: &cancelBtn, Layout: VBox{},
+					Children: []Widget{
+						ListBox{Model: mem, Accessibility: Accessibility{Name: "Miembros de " + name}},
+						PushButton{AssignTo: &cancelBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
+					},
+				}.Run(mw)
+				msgLB.SetFocus()
+			})
+		}()
+	}
+	syncArch = func() {
+		sayVoice("Sincronizando chats con el móvil. Puede tardar un minuto")
+		go func() {
+			rep := wa.SyncArchived()
+			ui(func() {
+				refreshChats()
+				sayVoice(rep)
+			})
+		}()
+	}
+	toggleArchivedView = func() {
+		if view != vList {
+			return
+		}
+		archivedView = !archivedView
+		refreshChats()
+		if archivedView {
+			chatsLbl.SetText("Chats archivados")
+			arcBtn.SetText("Volver a los chats")
+			arcBtn.Accessibility().SetName("Volver a los chats")
+			sayVoice(fmt.Sprintf("Chats archivados, %d", len(cm.rows)))
+		} else {
+			chatsLbl.SetText("Chats")
+			arcBtn.SetText("Chats archivados")
+			arcBtn.Accessibility().SetName("Chats archivados")
+			sayVoice("Chats")
+		}
+		chatLB.SetFocus()
+	}
+	archiveChat = func(jid, name string, archive bool) {
+		wa.SetArchived(jid, archive)
+		refreshChats()
+		if archive {
+			sayVoice(name + " archivado")
+		} else {
+			sayVoice(name + " desarchivado")
+		}
+	}
+	var callDlg *walk.Dialog
+	var showCallWindow func(string)
+	var placeCall func()
+	closeCallWindow := func() {
+		if callDlg != nil {
+			d := callDlg
+			callDlg = nil
+			d.Accept()
+		}
+	}
+	showCallWindow = func(name string) {
+		if callDlg != nil || !wa.InCall() {
+			return
+		}
+		defer func() {
+			if msg := recovered("ventana de llamada"); msg != "" {
+				callDlg = nil
+				sayVoice(msg)
+			}
+		}()
+		var dlg *walk.Dialog
+		var info *walk.TextEdit
+		var muteBtn, hangBtn, upBtn, downBtn, micUpBtn, micDownBtn *walk.PushButton
+		var start time.Time
+		label := func() string {
+			if t, act := wa.CallPhaseText(name); !act {
+				return t
+			}
+			if start.IsZero() {
+				start = time.Now()
+				sayVoice(name + " ha contestado")
+			}
+			s := int(time.Since(start).Seconds())
+			return fmt.Sprintf("En llamada con %s, %02d:%02d", name, s/60, s%60)
+		}
+		stopTick := make(chan struct{})
+		defer close(stopTick)
+		go func() {
+			defer recovered("reloj de llamada")
+			time.Sleep(150 * time.Millisecond)
+			ui(func() {
+				if dlg != nil && callDlg == nil {
+					callDlg = dlg
+				}
+			})
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopTick:
+					return
+				case <-t.C:
+					ui(func() {
+						if dlg != nil && !wa.InCall() {
+							callDlg = nil
+							dlg.Accept()
+							return
+						}
+						if callDlg == nil || info == nil {
+							return
+						}
+						info.SetText(label())
+						callDlg.SetTitle(label())
+					})
+				}
+			}
+		}()
+		_, _ = Dialog{
+			AssignTo: &dlg, Title: label(), MinSize: Size{Width: 380, Height: 260},
+			Layout: VBox{},
+			Children: []Widget{
+				TextEdit{AssignTo: &info, ReadOnly: true, Text: label(), Accessibility: Accessibility{Name: "Estado de la llamada"}},
+				PushButton{AssignTo: &muteBtn, Text: "Silenciar micrófono", Accessibility: Accessibility{Name: "Silenciar micrófono"}, OnClicked: func() {
+					go func() {
+						defer recovered("silenciar")
+						mu, ok := wa.ToggleMute()
+						ui(func() {
+							if !ok {
+								return
+							}
+							t := "Silenciar micrófono"
+							say := "Micrófono activado"
+							if mu {
+								t, say = "Activar micrófono", "Micrófono silenciado"
+							}
+							muteBtn.SetText(t)
+							muteBtn.Accessibility().SetName(t)
+							sayVoice(say)
+						})
+					}()
+				}},
+				PushButton{AssignTo: &upBtn, Text: "Subir volumen", Accessibility: Accessibility{Name: "Subir volumen"}, OnClicked: func() {
+					sayVoice(fmt.Sprintf("Volumen al %d por ciento", callVolume(25)))
+				}},
+				PushButton{AssignTo: &downBtn, Text: "Bajar volumen", Accessibility: Accessibility{Name: "Bajar volumen"}, OnClicked: func() {
+					sayVoice(fmt.Sprintf("Volumen al %d por ciento", callVolume(-25)))
+				}},
+				PushButton{AssignTo: &micUpBtn, Text: "Micrófono más alto", Accessibility: Accessibility{Name: "Micrófono más alto"}, OnClicked: func() {
+					sayVoice(fmt.Sprintf("Micrófono al %d por ciento", micVolume(25)))
+				}},
+				PushButton{AssignTo: &micDownBtn, Text: "Micrófono más bajo", Accessibility: Accessibility{Name: "Micrófono más bajo"}, OnClicked: func() {
+					sayVoice(fmt.Sprintf("Micrófono al %d por ciento", micVolume(-25)))
+				}},
+				PushButton{AssignTo: &hangBtn, Text: "Colgar", Accessibility: Accessibility{Name: "Colgar"}, OnClicked: func() {
+					go func() { defer recovered("colgar"); wa.HangUp() }()
+				}},
+			},
+		}.Run(mw)
+		callDlg = nil
+		if info != nil {
+			chatLB.SetFocus()
+		}
+	}
+	placeCall = func() {
+		if view != vChat || curChat == "" {
+			sayVoice("Abre primero el chat de la persona a la que quieres llamar")
+			return
+		}
+		if strings.HasSuffix(curChat, "@g.us") {
+			sayVoice("Las llamadas a grupos no están disponibles")
+			return
+		}
+		chat, name := curChat, curName
+		sayVoice("Llamando a " + name)
+		go func() {
+			defer func() {
+				if msg := recovered("Llamar"); msg != "" {
+					ui(func() { sayVoice(msg) })
+				}
+			}()
+			err := wa.PlaceCall(chat, name, func(n string) {
+				ui(func() {
+					closeCallWindow()
+					sayVoice("Llamada con " + n + " terminada")
+				})
+			})
+			ui(func() {
+				if err != nil {
+					sayVoice("No he podido llamar. " + err.Error())
+					return
+				}
+				showCallWindow(name)
+			})
+		}()
+	}
+	pickMic = func() {
+		devs := micList()
+		items := append([]string{"Predeterminado de Windows"}, devs...)
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		choice := -1
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Elegir micrófono", MinSize: Size{Width: 420, Height: 300},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: items, Accessibility: Accessibility{Name: "Micrófono"},
+					OnItemActivated: func() { choice = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		if choice < 0 {
+			return
+		}
+		if choice == 0 {
+			cfg.MicName, micWanted = "", ""
+			sayVoice("Micrófono: el predeterminado de Windows")
+		} else {
+			cfg.MicName, micWanted = devs[choice-1], devs[choice-1]
+			sayVoice("Micrófono: " + devs[choice-1] + ". Pulsa Ctrl R para probar la grabación")
+		}
+		cfg.save()
+	}
+	pickOut = func() {
+		devs := outList()
+		items := append([]string{"Predeterminado de Windows"}, devs...)
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		choice := -1
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Elegir salida de audio", MinSize: Size{Width: 420, Height: 300},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: items, Accessibility: Accessibility{Name: "Salida de audio"},
+					OnItemActivated: func() { choice = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		if choice < 0 {
+			return
+		}
+		if choice == 0 {
+			cfg.OutName, outWanted = "", ""
+			sayVoice("Salida de audio: la predeterminada de Windows")
+		} else {
+			cfg.OutName, outWanted = devs[choice-1], devs[choice-1]
+			sayVoice("Salida de audio: " + devs[choice-1] + ". Se usa para las notas de voz")
+		}
+		cfg.save()
+	}
+	toggleSpeed = func() {
+		old := speedPct()
+		next := 100
+		switch old {
+		case 100:
+			next = 150
+		case 150:
+			next = 200
+		}
+		cfg.PlaySpeed = next
+		cfg.save()
+		if speedBtn != nil {
+			speedBtn.SetText(map[int]string{100: "Velocidad normal", 150: "Velocidad rápida", 200: "Velocidad muy rápida"}[next])
+			speedBtn.Accessibility().SetName("Velocidad de las notas de voz")
+		}
+		sayVoice(speedText(next))
+		if !playing || fileAudio || voiceSrc == nil {
+			return
+		}
+		off := voiceOff + time.Since(voiceT0).Seconds()*float64(old)/100
+		src := voiceSrc
+		go func() {
+			defer recovered("velocidad")
+			out := stretchWAV(src, float64(next)/100, off)
+			ui(func() {
+				if voiceSrc == nil {
+					return
+				}
+				stopVoice()
+				if !playVoice(out) {
+					playing = false
+					return
+				}
+				playing = true
+				voiceGen++
+				gen := voiceGen
+				voiceT0, voiceOff = time.Now(), off
+				dur := float64(len(out)-44) / 32000
+				if len(out) > 28 {
+					dur = float64(len(out)-44) / float64(int(out[24])|int(out[25])<<8|int(out[26])<<16|int(out[27])<<24) / 2
+				}
+				time.AfterFunc(time.Duration(dur+1)*time.Second, func() {
+					ui(func() {
+						if gen == voiceGen {
+							playing = false
+						}
+					})
+				})
+			})
+		}()
+	}
+	closeChat := func() {
+		if view != vChat {
+			return
+		}
+		stopAudio()
+		discardRec()
+		curChat, curName = "", ""
+		replyTo = nil
+		wa.SetOpen("")
+		mm.lines = nil
+		mm.PublishItemsReset()
+		mw.SetTitle("WhatsApp accesible " + appVersion)
+		setView(vList)
+		refreshChats()
+		chatLB.SetFocus()
+		tryApplyHook()
+	}
+	installNow = func() {
+		if pendingUpdate == "" {
+			sayVoice("No hay actualizaciones pendientes")
+			return
+		}
+		if recState != 0 {
+			sayVoice("Termina primero la grabación o el archivo pendiente")
+			return
+		}
+		sayVoice("Actualizando a la versión " + pendingVersion + ". Se reinicia ahora")
+		if err := installUpdate(pendingUpdate, pendingVersion, hidden); err != nil {
+			sayVoice("No he podido instalar la versión nueva. " + err.Error())
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+		os.Exit(0)
+	}
+	tryApply := func() {
+		if pendingUpdate == "" || view != vList {
+			return
+		}
+		if autoOnOpen {
+			autoOnOpen = false
+			installNow()
+			return
+		}
+		sayVoice("Hay una actualización pendiente, versión " + pendingVersion + ". Pulsa Ctrl U o el botón Actualizar ahora")
+	}
+	send := func() {
+		if enterAction(false) {
+			return
+		}
+		t := strings.TrimSpace(input.Text())
+		if t == "" || curChat == "" {
+			return
+		}
+		input.SetText("")
+		wa.Send(curChat, t, replyTo)
+		if replyTo != nil {
+			replyTo = nil
+			input.Accessibility().SetName("Escribir mensaje a " + curName)
+			inLbl.SetText("Escribir mensaje a " + curName)
+		}
+		if cfg.Sounds {
+			play(sentWAV)
+		}
+		if cfg.ReadSent {
+			speak("Enviado a " + curName + ": " + t)
+		}
+	}
+	selRow := func() *msgRow {
+		i := msgLB.CurrentIndex()
+		if i < 0 || i >= len(curRows) || curRows[i].Sep {
+			return nil
+		}
+		r := curRows[i]
+		return &r
+	}
+	copyText := func(t, ok string) {
+		if err := walk.Clipboard().SetText(t); err != nil {
+			sayVoice("No he podido copiar")
+			return
+		}
+		sayVoice(ok)
+	}
+	actCopyMsg := func() {
+		if r := selRow(); r != nil {
+			copyText(r.Line(), "Mensaje copiado")
+		}
+	}
+	actCopyText := func() {
+		if r := selRow(); r != nil {
+			copyText(r.Text, "Texto copiado")
+		}
+	}
+	actReply := func() {
+		r := selRow()
+		if r == nil {
+			return
+		}
+		if strings.HasSuffix(curChat, "@g.us") {
+			sayVoice("Responder citando solo funciona en chats individuales")
+			return
+		}
+		replyTo = r
+		name := "Escribir respuesta a " + curName
+		input.Accessibility().SetName(name)
+		inLbl.SetText(name)
+		short := r.Text
+		if len(short) > 80 {
+			short = short[:80]
+		}
+		input.SetFocus()
+		speak("Respondiendo a: " + short)
+	}
+	actRemove := func() {
+		r := selRow()
+		if r == nil {
+			return
+		}
+		if walk.MsgBox(mw, "Quitar mensaje", "Se quita solo de esta lista, en este programa. No se borra en tu móvil ni para la otra persona. ¿Quitarlo?", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+			wa.DeleteLocal(curChat, r.ID)
+			sayVoice("Mensaje quitado de esta lista")
+		}
+	}
+	doPair := func() {
+		ph := strings.TrimSpace(phoneEdit.Text())
+		if len(ph) < 8 {
+			sayVoice("Escribe el número completo con prefijo de país, sin el signo más")
+			return
+		}
+		sayVoice("Pidiendo el código, un momento")
+		lastCode = ""
+		codeEdit.SetText("")
+		setView(vPair)
+		wa.Pair(ph)
+		phoneEdit.SetText("")
+	}
+	toggle := func(v *bool, name string) {
+		*v = !*v
+		cfg.save()
+		if *v {
+			sayVoice(name + " activado")
+		} else {
+			sayVoice(name + " desactivado")
+		}
+	}
+	hotkeys := func(k walk.Key) {
+		switch k {
+		case walk.KeyF1:
+			if view != vPair && pickMic != nil {
+				if walk.ModifiersDown()&walk.ModShift != 0 {
+					pickOut()
+				} else {
+					pickMic()
+				}
+			}
+		case walk.KeyF2:
+			toggle(&cfg.ReadSent, "Leer lo que envío")
+		case walk.KeyF4:
+			toggle(&cfg.Sounds, "Sonidos")
+		case walk.KeyF5:
+			toggle(&cfg.StatusVoice, "Avisar del estado de envío")
+		case walk.KeyOEMPlus, walk.KeyAdd, walk.KeyOEMMinus, walk.KeySubtract:
+			if walk.ModifiersDown()&walk.ModControl != 0 && applyFont != nil {
+				d := 1
+				if k == walk.KeyOEMMinus || k == walk.KeySubtract {
+					d = -1
+				}
+				n := cfg.FontSize + d
+				if n < 9 || n > 28 {
+					sayVoice("Tamaño de letra límite")
+					return
+				}
+				cfg.FontSize = n
+				cfg.save()
+				applyFont()
+				sayVoice(fmt.Sprintf("Tamaño de letra %d", n))
+			}
+		case walk.KeyO:
+			if walk.ModifiersDown()&walk.ModControl != 0 && view == vChat && recState == 0 {
+				pickAttach("Elegir archivo para enviar", allFilter)
+			}
+		case walk.KeyR:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				go func() {
+					name, ok := wa.RejectCall()
+					ui(func() {
+						switch {
+						case name == "":
+							sayVoice("No hay ninguna llamada sonando")
+						case ok:
+							sayVoice("Llamada de " + name + " rechazada")
+						default:
+							sayVoice("No he podido rechazar la llamada")
+						}
+					})
+				}()
+				return
+			}
+			if walk.ModifiersDown()&walk.ModControl != 0 && view == vChat {
+				switch recState {
+				case 0:
+					startRec()
+				case 1:
+					stopRec()
+				case 2, 3:
+					discardRec()
+					startRec()
+				}
+			}
+		case walk.KeyC:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				sayVoice("Contestando")
+				go func() {
+					defer func() {
+						if msg := recovered("Ctrl+Mayús+C"); msg != "" {
+							ui(func() { sayVoice(msg) })
+						}
+					}()
+					name, err := wa.AnswerCall(func(n string) {
+						ui(func() {
+							closeCallWindow()
+							sayVoice("Llamada con " + n + " terminada")
+						})
+					})
+					ui(func() {
+						if err != nil {
+							sayVoice("No he podido contestar. " + err.Error())
+							return
+						}
+						sayVoice("Llamada con " + name + " en curso")
+						showCallWindow(name)
+					})
+				}()
+			}
+		case walk.KeyX:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				go func() {
+					ok := wa.HangUp()
+					ui(func() {
+						if !ok {
+							sayVoice("No hay ninguna llamada en curso")
+						}
+					})
+				}()
+			}
+		case walk.KeyM:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				go func() {
+					m, ok := wa.ToggleMute()
+					ui(func() {
+						switch {
+						case !ok:
+							sayVoice("No hay ninguna llamada en curso")
+						case m:
+							sayVoice("Micrófono silenciado")
+						default:
+							sayVoice("Micrófono activado")
+						}
+					})
+				}()
+			}
+		case walk.KeyU:
+			if walk.ModifiersDown()&walk.ModControl != 0 && installNow != nil {
+				installNow()
+			}
+		case walk.KeyN:
+			if walk.ModifiersDown()&walk.ModControl != 0 && newChat != nil {
+				newChat()
+			}
+		case walk.KeyP:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				exe, err := os.Executable()
+				if err != nil {
+					sayVoice("No he podido obtener la ruta del programa")
+				} else if cerr := walk.Clipboard().SetText(exe); cerr != nil {
+					sayVoice("No he podido copiar la ruta. La ruta es " + exe)
+				} else {
+					sayVoice("Ruta del programa copiada. Pégala con Control V en la excepción del antivirus. " + exe)
+				}
+			}
+		case walk.KeyV:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && toggleSpeed != nil {
+				toggleSpeed()
+			}
+		case walk.KeyL:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && placeCall != nil {
+				placeCall()
+			}
+		case walk.KeyG:
+			if walk.ModifiersDown()&walk.ModControl != 0 && showMembers != nil {
+				showMembers()
+			}
+		case walk.KeyA:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && view == vList && syncArch != nil {
+				syncArch()
+			}
+		case walk.KeyE:
+			if walk.ModifiersDown()&walk.ModControl != 0 && toggleArchivedView != nil {
+				toggleArchivedView()
+			}
+		case walk.KeyD:
+			if walk.ModifiersDown()&walk.ModControl != 0 && archiveChat != nil {
+				if view == vList {
+					if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+						archiveChat(cm.rows[i].JID, cm.rows[i].Name, !cm.rows[i].Archived)
+					}
+				} else if view == vChat {
+					j, n := curChat, curName
+					arch := false
+					for _, r := range wa.Chats() {
+						if r.JID == j {
+							arch = r.Archived
+						}
+					}
+					closeChat()
+					archiveChat(j, n, !arch)
+				}
+			}
+		case walk.KeyQ:
+			if walk.ModifiersDown()&walk.ModControl != 0 && quitFn != nil {
+				quitFn()
+			}
+		case walk.KeyF11:
+			toggle(&cfg.Balloon, "Globo de aviso en segundo plano")
+		case walk.KeyF12:
+			cfg.NotifyV = (cfg.notifyMode()+1)%3 + 1
+			cfg.save()
+			sayVoice([]string{"Avisos de mensajes: solo la cantidad", "Avisos de mensajes: cantidad y de quién", "Avisos de mensajes: cantidad, de quién y parte del mensaje"}[cfg.notifyMode()])
+		case walk.KeyF9:
+			toggle(&cfg.OnlineBG, "Aparecer en línea en segundo plano")
+			if updatePresence != nil {
+				updatePresence()
+			}
+		case walk.KeyF3:
+			toggle(&cfg.Typing, "Aviso de está escribiendo")
+		case walk.KeyF7:
+			if view != vChat {
+				return
+			}
+			if si := sepIndex(); si >= 0 && pending {
+				msgLB.SetCurrentIndex(si)
+				msgLB.SetFocus()
+			} else {
+				sayVoice("No hay mensajes sin leer")
+			}
+		case walk.KeyF8:
+			hk := "Ninguna tecla global para volver desde segundo plano está libre"
+			if len(hotkeyNames) > 0 {
+				hk = "Teclas para volver desde segundo plano, activas: " + strings.Join(hotkeyNames, ", ")
+			}
+			mic := "Micrófono: el predeterminado de Windows"
+			if cfg.MicName != "" {
+				mic = "Micrófono elegido: " + cfg.MicName
+			}
+			out := "Salida: la predeterminada de Windows"
+			if cfg.OutName != "" {
+				out = "Salida elegida: " + cfg.OutName
+			}
+			hk += ". " + mic + ". " + out + ". " + voipStatus()
+			if lastCrash != "" {
+				hk += ". Último cierre por error: " + lastCrash
+			}
+			sayVoice(wa.Diag() + ". " + hk + ". " + recDevices())
+		case walk.KeyF6:
+			if view == vPair && lastCode != "" {
+				speak("Tu código es " + spell(lastCode))
+			}
+		}
+	}
+
+	wa.OnState = func(s string) {
+		ui(func() {
+			switch {
+			case s == "needpair":
+				online = false
+				setView(vPair)
+				phoneEdit.SetFocus()
+				speak("Vincular WhatsApp. Escribe tu número de teléfono con prefijo de país, sin el signo más, y pulsa Intro.")
+			case strings.HasPrefix(s, "code:"):
+				lastCode = strings.TrimPrefix(s, "code:")
+				codeEdit.SetText(lastCode)
+				setView(vPair)
+				codeEdit.SetFocus()
+				speak("Tu código es " + spell(lastCode) + ". En el móvil: WhatsApp, Dispositivos vinculados, Vincular un dispositivo, Vincular con número de teléfono, y escribe el código. F6 repite el código.")
+			case s == "paired":
+				sayVoice("Vinculado. Conectando")
+			case s == "connecting":
+				online = false
+				say("Conectando")
+			case s == "online":
+				first := view == vPair
+				online = true
+				lastCode = ""
+				if first {
+					setView(vList)
+					chatLB.SetFocus()
+					sayVoice("Conectado. Los chats antiguos irán llegando en unos minutos")
+				} else {
+					say("Conectado")
+				}
+				refreshChats()
+			case s == "loggedout":
+				sayVoice("Se cerró la sesión desde el teléfono")
+			}
+		})
+	}
+	wa.OnError = func(m string) { ui(func() { sayVoice(m) }) }
+	var pendMu sync.Mutex
+	chatsPending, msgsPending := false, false
+	wa.OnChats = func() {
+		pendMu.Lock()
+		if chatsPending {
+			pendMu.Unlock()
+			return
+		}
+		chatsPending = true
+		pendMu.Unlock()
+		time.AfterFunc(300*time.Millisecond, func() {
+			pendMu.Lock()
+			chatsPending = false
+			pendMu.Unlock()
+			ui(refreshChats)
+		})
+	}
+	wa.OnMsgs = func(chat string) {
+		ui(func() {
+			if chat != curChat {
+				return
+			}
+			pendMu.Lock()
+			if msgsPending {
+				pendMu.Unlock()
+				return
+			}
+			msgsPending = true
+			pendMu.Unlock()
+			time.AfterFunc(200*time.Millisecond, func() {
+				pendMu.Lock()
+				msgsPending = false
+				pendMu.Unlock()
+				ui(func() { refreshMsgs(false) })
+			})
+		})
+	}
+	wa.OnIncoming = func(chat, chatName, sender, text string) {
+		ui(func() {
+			if cfg.Sounds {
+				play(recvWAV)
+			}
+			if chat == curChat && view == vChat {
+				if sender != chatName && sender != "" {
+					speak(sender + ": " + text)
+				} else {
+					speak(chatName + ": " + text)
+				}
+			} else {
+				who := chatName
+				if sender != "" && sender != chatName {
+					who = chatName + ", " + sender
+				}
+				bgCount++
+				found := false
+				for _, n := range bgWho {
+					if n == chatName {
+						found = true
+					}
+				}
+				if !found {
+					bgWho = append(bgWho, chatName)
+				}
+				mode := cfg.notifyMode()
+				cnt := "1 mensaje nuevo"
+				if bgCount > 1 {
+					cnt = fmt.Sprintf("%d mensajes nuevos", bgCount)
+				}
+				msg := cnt
+				if mode >= 1 {
+					msg += ", de " + strings.Join(bgWho, ", ")
+				}
+				if mode >= 2 {
+					t := text
+					if r := []rune(t); len(r) > 120 {
+						t = string(r[:120]) + "..."
+					}
+					msg += ". Último de " + who + ": " + t
+				}
+				speak(msg)
+				if hidden && cfg.Balloon && ni != nil {
+					title := cnt
+					body := ""
+					if mode >= 1 {
+						body = "De " + strings.Join(bgWho, ", ")
+					}
+					if mode >= 2 {
+						t := text
+						if r := []rune(t); len(r) > 120 {
+							t = string(r[:120]) + "..."
+						}
+						body = who + ": " + t
+					}
+					if body == "" {
+						body = "Abre WhatsApp accesible para leerlos"
+					}
+					ni.ShowInfo(title, body)
+				}
+			}
+		})
+	}
+	var typingOn bool
+	var typingTimer *time.Timer
+	wa.OnSynced = func() {
+		ui(func() {
+			refreshChats()
+			speak("Sincronización de chats terminada")
+		})
+	}
+	var callTimer *time.Timer
+	wa.OnCall = func(name, kind string) {
+		ui(func() {
+			if cfg.Sounds {
+				play(recvWAV)
+			}
+			msg := kind + " de " + name + ". Ctrl+Mayús+C para contestar, Ctrl+Mayús+R para rechazarla"
+			speak(msg)
+			say(msg)
+			if hidden && ni != nil {
+				ni.ShowInfo(kind+" de "+name, "Ctrl+Mayús+C para contestar, Ctrl+Mayús+R para rechazarla")
+			}
+			if callTimer != nil {
+				callTimer.Stop()
+			}
+			rep := 0
+			var again func()
+			again = func() {
+				rep++
+				callTimer = nil
+				if !wa.Ringing() || rep > 6 {
+					return
+				}
+				ui(func() { speak(kind + " de " + name + ". Ctrl+Mayús+C para contestar, Ctrl+Mayús+R para rechazarla") })
+				callTimer = time.AfterFunc(5*time.Second, again)
+			}
+			callTimer = time.AfterFunc(5*time.Second, again)
+		})
+	}
+	wa.OnCallEnd = func(name, how string) {
+		ui(func() {
+			switch how {
+			case "accept":
+				speak("Llamada de " + name + " contestada en otro dispositivo")
+			case "reject":
+				speak("Llamada de " + name + " rechazada")
+			default:
+				speak("Llamada perdida de " + name)
+				if hidden && ni != nil {
+					ni.ShowInfo("Llamada perdida", name)
+				}
+			}
+		})
+	}
+	wa.OnTyping = func(chat, name string, composing, audio bool) {
+		ui(func() {
+			if chat != curChat || view != vChat || !cfg.Typing {
+				return
+			}
+			if !composing {
+				typingOn = false
+				if typingTimer != nil {
+					typingTimer.Stop()
+				}
+				return
+			}
+			if typingTimer != nil {
+				typingTimer.Stop()
+			}
+			typingTimer = time.AfterFunc(12*time.Second, func() { ui(func() { typingOn = false }) })
+			if typingOn {
+				return
+			}
+			typingOn = true
+			if audio {
+				say(name + " está grabando audio")
+				speak(name + " está grabando audio")
+			} else {
+				say(name + " está escribiendo")
+				speak(name + " está escribiendo")
+			}
+		})
+	}
+	wa.OnStatus = func(chat, chatName string, st int) {
+		ui(func() {
+			if cfg.StatusVoice && (st == stDeliv || st == stRead) {
+				speak(chatName + ", " + statusWord(st))
+			}
+		})
+	}
+
+	err := MainWindow{
+		AssignTo: &mw,
+		Title:    "WhatsApp accesible " + appVersion,
+		MinSize:  Size{Width: 600, Height: 420},
+		Layout:   VBox{},
+		Children: []Widget{
+			Label{AssignTo: &pairLbl, Visible: false, Text: "Vincular WhatsApp. Escribe tu número con prefijo de país, sin el signo más ni espacios, y pulsa Intro. Recibirás un código de 8 caracteres. En el móvil: WhatsApp, Dispositivos vinculados, Vincular un dispositivo, Vincular con número de teléfono, y escribe el código."},
+			Label{AssignTo: &phoneLbl, Visible: false, Text: "Tu número de teléfono con prefijo de país"},
+			LineEdit{AssignTo: &phoneEdit, Visible: false, Accessibility: Accessibility{Name: "Tu número de teléfono con prefijo de país, sin el signo más"}},
+			PushButton{AssignTo: &pairBtn, Visible: false, Text: "Obtener código", Accessibility: Accessibility{Name: "Obtener código"}, OnClicked: func() { doPair() }},
+			Label{AssignTo: &codeLbl, Visible: false, Text: "Código de vinculación"},
+			LineEdit{AssignTo: &codeEdit, Visible: false, ReadOnly: true, Accessibility: Accessibility{Name: "Código de vinculación"}},
+			Label{AssignTo: &chatsLbl, Text: "Chats", Accessibility: Accessibility{Name: "Chats"}},
+			ListBox{AssignTo: &chatLB, Model: cm, StretchFactor: 3,
+				Accessibility: Accessibility{Name: "Lista de chats"},
+				ContextMenuItems: []MenuItem{
+					Action{Text: "Archivar o desarchivar chat", OnTriggered: func() {
+						if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+							archiveChat(cm.rows[i].JID, cm.rows[i].Name, !cm.rows[i].Archived)
+						}
+					}},
+				},
+				OnItemActivated: func() { openChat() }},
+			PushButton{AssignTo: &newBtn, Text: "Nuevo chat o buscar", Visible: false, Accessibility: Accessibility{Name: "Nuevo chat o buscar"}, OnClicked: func() { newChat() }},
+			PushButton{AssignTo: &arcBtn, Text: "Chats archivados", Visible: false, Accessibility: Accessibility{Name: "Chats archivados"}, OnClicked: func() { toggleArchivedView() }},
+			PushButton{AssignTo: &syncBtn, Text: "Sincronizar chats", Visible: false, Accessibility: Accessibility{Name: "Sincronizar chats"}, OnClicked: func() { syncArch() }},
+			PushButton{AssignTo: &updBtn, Text: "Actualizar ahora", Visible: false, Accessibility: Accessibility{Name: "Actualizar ahora"}, OnClicked: func() { installNow() }},
+			Label{AssignTo: &msgsLbl, Text: "Mensajes", Visible: false},
+			ListBox{AssignTo: &msgLB, Model: mm, StretchFactor: 3, Visible: false,
+				OnItemActivated: func() {
+					if !enterAction(false) {
+						playRow()
+					}
+				},
+				ContextMenuItems: []MenuItem{
+					Action{Text: "Copiar mensaje", OnTriggered: func() { actCopyMsg() }},
+					Action{Text: "Copiar solo el texto", OnTriggered: func() { actCopyText() }},
+					Action{Text: "Responder", OnTriggered: func() { actReply() }},
+					Action{Text: "Quitar de esta lista", OnTriggered: func() { actRemove() }},
+				},
+				Accessibility: Accessibility{Name: "Lista de mensajes"}},
+			Label{AssignTo: &inLbl, Text: "Escribir mensaje", Visible: false},
+			LineEdit{AssignTo: &input, Visible: false, Accessibility: Accessibility{Name: "Escribir mensaje"}},
+			PushButton{AssignTo: &sendBtn, Text: "Enviar", Visible: false, Accessibility: Accessibility{Name: "Enviar"}, OnClicked: send},
+			PushButton{AssignTo: &callBtn, Text: "Llamar", Visible: false, Accessibility: Accessibility{Name: "Llamar"}, OnClicked: func() { placeCall() }},
+			PushButton{AssignTo: &speedBtn, Text: "Velocidad normal", Visible: false, Accessibility: Accessibility{Name: "Velocidad de las notas de voz"}, OnClicked: func() { toggleSpeed() }},
+			PushButton{AssignTo: &attBtn, Text: "Adjuntar", Visible: false, Accessibility: Accessibility{Name: "Adjuntar"}, OnClicked: func() { attachMenu() }},
+			PushButton{AssignTo: &memBtn, Text: "Miembros del grupo", Visible: false, Accessibility: Accessibility{Name: "Miembros del grupo"}, OnClicked: func() { showMembers() }},
+			Label{AssignTo: &status, Text: "", Accessibility: Accessibility{Name: "Estado"}},
+		},
+	}.Create()
+	if err != nil {
+		panic(err)
+	}
+	msgLB.CurrentIndexChanged().Attach(func() {
+		if pending && view == vChat {
+			if si := sepIndex(); si >= 0 && msgLB.CurrentIndex() > si {
+				pending = false
+				wa.ClearUnread(curChat)
+				refreshChats()
+			}
+		}
+	})
+	applyFont = func() {
+		f, err := walk.NewFont("Segoe UI", cfg.FontSize, 0)
+		if err != nil {
+			return
+		}
+		mw.SetFont(f)
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, pairBtn} {
+			w.SetFont(f)
+		}
+	}
+	updatePresence = func() { wa.SetPresence(!hidden || cfg.OnlineBG) }
+	wa.WantOnline.Store(!startHidden || cfg.OnlineBG)
+	applyFont()
+	showWin := func() {
+		win.ShowWindow(mw.Handle(), win.SW_SHOW)
+		win.ShowWindow(mw.Handle(), win.SW_RESTORE)
+		win.SetForegroundWindow(mw.Handle())
+		hidden = false
+		bgReset()
+		updatePresence()
+		if view == vList {
+			chatLB.SetFocus()
+			speak("WhatsApp accesible, lista de chats")
+		}
+	}
+	hideWin := func() {
+		hidden = true
+		if view == vChat {
+			closeChat()
+		}
+		win.ShowWindow(mw.Handle(), win.SW_HIDE)
+		hidden = true
+		updatePresence()
+		speak("En segundo plano")
+	}
+	quitApp := func() {
+		if quitting {
+			return
+		}
+		quitting = true
+		speak("Cerrando")
+		wa.Close()
+		if ni != nil {
+			ni.Dispose()
+		}
+		time.AfterFunc(1200*time.Millisecond, func() { os.Exit(0) })
+		mw.Close()
+	}
+	quitFn = quitApp
+	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		if quitting {
+			return
+		}
+		*canceled = true
+		hideWin()
+	})
+	if n, err := walk.NewNotifyIcon(mw); err == nil {
+		ni = n
+		ni.SetIcon(walk.IconApplication())
+		ni.SetToolTip("WhatsApp accesible")
+		open := walk.NewAction()
+		open.SetText("Abrir WhatsApp")
+		open.Triggered().Attach(func() { showWin() })
+		exit := walk.NewAction()
+		exit.SetText("Salir")
+		exit.Triggered().Attach(func() { quitApp() })
+		ni.ContextMenu().Actions().Add(open)
+		ni.ContextMenu().Actions().Add(exit)
+		ni.MouseDown().Attach(func(x, y int, b walk.MouseButton) {
+			if b == walk.LeftButton {
+				showWin()
+			}
+		})
+		ni.SetVisible(true)
+	}
+	watchShowEvent(func() { ui(showWin) })
+	hotkeyNames = watchHotkey(func() { ui(showWin) })
+	msgLB.KeyDown().Attach(func(k walk.Key) {
+		if k == walk.KeySpace && view == vChat {
+			if !enterAction(true) {
+				playRow()
+			}
+		}
+	})
+	chatLB.KeyDown().Attach(func(k walk.Key) {
+		if k != walk.KeySpace || view != vList {
+			return
+		}
+		i := chatLB.CurrentIndex()
+		if i < 0 || i >= len(cm.rows) {
+			return
+		}
+		c := cm.rows[i]
+		rows := wa.Messages(c.JID)
+		var pick []msgRow
+		if c.Unread > 0 {
+			for j := len(rows) - 1; j >= 0 && len(pick) < c.Unread && len(pick) < 10; j-- {
+				if !rows[j].FromMe {
+					pick = append([]msgRow{rows[j]}, pick...)
+				}
+			}
+		}
+		if len(pick) == 0 {
+			from := len(rows) - 3
+			if from < 0 {
+				from = 0
+			}
+			pick = rows[from:]
+		}
+		if len(pick) == 0 {
+			sayVoice("No hay mensajes guardados de este chat. Ábrelo con Intro")
+			return
+		}
+		if c.Unread > 0 && len(rows) > 0 && len(pick) > 0 && pick[len(pick)-1].ID != rows[len(rows)-1].ID && !rows[len(rows)-1].FromMe {
+			pick = append(pick, rows[len(rows)-1])
+		}
+		var parts []string
+		for _, r := range pick {
+			parts = append(parts, r.Line())
+		}
+		txt := strings.Join(parts, ". ")
+		time.AfterFunc(250*time.Millisecond, func() { speak(txt) })
+	})
+	muteSpace(chatLB.Handle())
+	muteEnter(input.Handle())
+	muteEnter(phoneEdit.Handle())
+	input.KeyDown().Attach(func(k walk.Key) {
+		if k == walk.KeyReturn {
+			send()
+		}
+	})
+	phoneEdit.KeyDown().Attach(func(k walk.Key) {
+		if k == walk.KeyReturn {
+			doPair()
+		}
+	})
+	for _, w := range []walk.Widget{chatLB, msgLB, input, phoneEdit, codeEdit} {
+		w.KeyDown().Attach(hotkeys)
+	}
+	mw.KeyDown().Attach(hotkeys)
+	altRHandler = func() bool {
+		if view != vChat || inMenuMode() || win.GetActiveWindow() != mw.Handle() || walk.ModifiersDown()&walk.ModControl != 0 {
+			return false
+		}
+		if selRow() == nil {
+			sayVoice("Selecciona un mensaje en la lista para responderle")
+			return true
+		}
+		actReply()
+		return true
+	}
+	installEscapeHook(func() bool {
+		if recState != 0 && view == vChat && !inMenuMode() && win.GetActiveWindow() == mw.Handle() {
+			discardRec()
+			sayVoice("Descartado")
+			return true
+		}
+		if (view != vChat && view != vList) || inMenuMode() || win.GetActiveWindow() != mw.Handle() {
+			return false
+		}
+		if view == vList {
+			if archivedView {
+				toggleArchivedView()
+				return true
+			}
+			hideWin()
+			return true
+		}
+		closeChat()
+		return true
+	})
+	tryApplyHook = func() { tryApply() }
+	setView(vList)
+	refreshChats()
+	if !startHidden {
+		win.ShowWindow(mw.Handle(), win.SW_SHOW)
+		chatLB.SetFocus()
+	}
+	if updatedTo != "" {
+		time.AfterFunc(1500*time.Millisecond, func() {
+			ui(func() { sayVoice("Actualizado a la versión " + updatedTo) })
+			cleanupOld()
+		})
+	} else {
+		cleanupOld()
+	}
+	go func() {
+		first := true
+		have := ""
+		for {
+			d := time.Minute
+			if first {
+				d = 3 * time.Second
+			}
+			time.Sleep(d)
+			wasFirst := first
+			first = false
+			p, v, err := checkForUpdate(appVersion, updateDir(), have)
+			if err != nil || v == "" || !versionGreater(v, appVersion) {
+				continue
+			}
+			if p == "" {
+				continue // already downloaded and announced
+			}
+			have = v
+			ui(func() {
+				pendingUpdate, pendingVersion = p, v
+				if wasFirst {
+					autoOnOpen = true
+				}
+				if view == vList {
+					updBtn.SetVisible(true)
+				}
+				if wasFirst && view == vList {
+					tryApply()
+					return
+				}
+				sayVoice("Hay una actualización, versión " + v + ". Ctrl U para actualizar ahora")
+			})
+		}
+	}()
+	go func() {
+		if err := wa.Start(); err != nil {
+			ui(func() { sayVoice("Error al iniciar: " + err.Error()) })
+		}
+	}()
+	_ = online
+	mw.Run()
+	os.Exit(0)
+}

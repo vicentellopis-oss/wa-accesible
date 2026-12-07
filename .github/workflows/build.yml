@@ -1,0 +1,37 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Compilar
+        env:
+          GOFLAGS: -mod=mod
+          GOOS: windows
+          GOARCH: amd64
+        run: go build -trimpath -buildvcs=false -ldflags "-H windowsgui -s -w -buildid=" -o WhatsAppAccesible.exe .
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: WhatsAppAccesible-unsigned
+          path: WhatsAppAccesible.exe
+      # Firma con SignPath: se activa cuando SignPath Foundation apruebe el proyecto.
+      # Hay que crear en GitHub los secretos/variables SIGNPATH_API_TOKEN y SIGNPATH_ORGANIZATION_ID.
+      # - uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      #     project-slug: wa-accesible
+      #     signing-policy-slug: release-signing
+      #     github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: signed

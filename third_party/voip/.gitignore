@@ -1,0 +1,13 @@
+_ref/
+*.test
+*.out
+.DS_Store
+/voipcli
+/cmd/voipcli/voipcli
+*.db
+*.pcm
+*.db-shm
+*.db-wal
+/examples/bin/
+*.h264
+_local/
