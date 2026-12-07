@@ -9,3 +9,7 @@ Este programa no envía ninguna información a otros sistemas en red, salvo cuan
 Tus mensajes, sesión y ajustes se guardan solo en tu equipo (`%APPDATA%\\WhatsAppAccesible`). Para desinstalar, borra el .exe y esa carpeta. El programa no se instala en el sistema ni modifica su configuración.
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The only exceptions are WhatsApp's own servers and the version check described above.
+
+## Cámara / Camera
+
+La cámara solo se abre cuando pulsas "Activar cámara" dentro de una llamada. La imagen se envía únicamente a los participantes de esa llamada, cifrada por WhatsApp, y no se guarda. / The camera opens only when you turn it on during a call. Video goes only to the call participants, end to end encrypted by WhatsApp, and is never stored.

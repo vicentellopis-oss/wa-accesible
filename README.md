@@ -28,9 +28,13 @@ GitHub Actions compila lo mismo en cada cambio (`.github/workflows/build.yml`).
 
 Ver [PRIVACY.md](PRIVACY.md). En resumen: el programa solo habla con los servidores de WhatsApp y, para avisar de versiones nuevas, con `conecta.vicentellopis.es`. No envía datos a nadie más. Las sesiones y mensajes se guardan solo en tu equipo, en `%APPDATA%\WhatsAppAccesible`.
 
+## Llamadas / Calls
+
+Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.47. / Voice, group and video calls, keyboard and NVDA first.
+
 ## Code signing policy
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation (solicitud en curso; binarios sin firmar hasta su aprobación).
+Free code signing provided by SignPath.io, certificate by SignPath Foundation (ya solicitada; binarios sin firmar hasta su aprobación).
 
 - Autores, revisores y aprobadores: Vicente Llopis, mantenedor único ([@vicentellopis-oss](https://github.com/vicentellopis-oss)). Los cambios de otras personas entran por pull request y los revisa el mantenedor.
 - Solo se firman binarios compilados por GitHub Actions desde este repositorio, y cada versión requiere aprobación manual.

@@ -101,10 +101,11 @@ func (w *WA) AnswerCall(onEnd func(reason string)) (name string, rerr error) {
 	if busy {
 		return "", errors.New("ya hay una llamada en curso")
 	}
-	if in == nil || !ci.Ringing || ci.Group {
-		return "", errors.New("no hay ninguna llamada de una persona sonando")
+	if in == nil || !ci.Ringing {
+		return "", errors.New("no hay ninguna llamada sonando")
 	}
 	logCall("contestar: abriendo audio")
+	resetCamera()
 	audio := voip.NewPCMAudio(8, 64)
 	stop, err := startCallAudio(audio)
 	if err != nil {
@@ -113,7 +114,26 @@ func (w *WA) AnswerCall(onEnd func(reason string)) (name string, rerr error) {
 	logCall("contestar: audio listo, aceptando")
 	ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
 	defer cancel()
-	h, err := c.Accept(ctx, in, voip.AcceptOptions{CallOptions: voip.CallOptions{AudioSource: audio, AudioSink: audio}})
+	co := voip.CallOptions{AudioSource: audio, AudioSink: audio}
+	if ci.Video {
+		w.ensureVideoSink()
+		camState.mu.Lock()
+		co.VideoSource, co.VideoSink = camState.src, camState.sink
+		camState.mu.Unlock()
+		logCall("contestar: videollamada, con vídeo")
+	}
+	h, err := c.Accept(ctx, in, voip.AcceptOptions{CallOptions: co})
+	if err != nil && ci.Video {
+		logCall("contestar: con vídeo falló (%v), pruebo solo audio", err)
+		resetCamera()
+		h, err = c.Accept(ctx, in, voip.AcceptOptions{CallOptions: voip.CallOptions{AudioSource: audio, AudioSink: audio}})
+		ci.Video = false
+	}
+	if err == nil && ci.Video {
+		camState.mu.Lock()
+		camState.started = true
+		camState.mu.Unlock()
+	}
 	if err != nil {
 		stop()
 		audio.Close()
@@ -135,6 +155,10 @@ func (w *WA) attachCall(h *voip.CallHandle, stop func(), audio *voip.PCMAudio, n
 	vs.mu.Unlock()
 	var lastStats atomic.Value
 	statDone := make(chan struct{})
+	if h.IsGroup() {
+		go w.watchRoster(h, statDone)
+	}
+	go w.watchVideoEvents(h, statDone)
 	go func() {
 		defer recovered("estadísticas")
 		t := time.NewTicker(time.Second)
@@ -167,6 +191,7 @@ func (w *WA) attachCall(h *voip.CallHandle, stop func(), audio *voip.PCMAudio, n
 		if st != nil {
 			st()
 		}
+		resetCamera()
 		if onEnd != nil {
 			onEnd(name)
 		}
@@ -192,9 +217,22 @@ func (w *WA) PlaceCall(chat, name string, onEnd func(string)) (rerr error) {
 		return errors.New("ya hay una llamada en curso")
 	}
 	j, err := types.ParseJID(chat)
-	if err != nil || (j.Server != types.DefaultUserServer && j.Server != types.HiddenUserServer) {
-		return errors.New("solo se puede llamar a una persona, no a un grupo")
+	if err != nil || (j.Server != types.DefaultUserServer && j.Server != types.HiddenUserServer && j.Server != types.GroupServer) {
+		return errors.New("no se puede llamar a este chat")
 	}
+	var targets []types.JID
+	if j.Server == types.GroupServer {
+		gctx, gc := context.WithTimeout(w.ctx, 15*time.Second)
+		gi, gerr := w.cli.GetGroupInfo(gctx, j)
+		gc()
+		if gerr != nil {
+			return errors.New("no he podido leer los miembros del grupo")
+		}
+		for _, p := range gi.Participants {
+			targets = append(targets, p.JID)
+		}
+	}
+	resetCamera()
 	audio := voip.NewPCMAudio(8, 64)
 	stop, err := startCallAudio(audio)
 	if err != nil {
@@ -203,7 +241,13 @@ func (w *WA) PlaceCall(chat, name string, onEnd func(string)) (rerr error) {
 	logCall("llamar: audio listo, llamando")
 	ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
 	defer cancel()
-	h, err := c.CallDirect(ctx, j, voip.CallOptions{AudioSource: audio, AudioSink: audio})
+	var h *voip.CallHandle
+	opts := voip.CallOptions{AudioSource: audio, AudioSink: audio}
+	if j.Server == types.GroupServer {
+		h, err = c.GroupCall(ctx, targets, voip.GroupCallOptions{CallOptions: opts, GroupJID: &j, ExcludeLocalUser: true})
+	} else {
+		h, err = c.CallDirect(ctx, j, opts)
+	}
 	if err != nil {
 		stop()
 		audio.Close()
@@ -272,4 +316,121 @@ func (w *WA) ToggleMute() (bool, bool) {
 	defer cancel()
 	h.SetMuted(ctx, m)
 	return m, true
+}
+
+// onCallSay speaks a call event (set by the UI).
+var onCallSay func(string)
+
+// watchRoster announces who joins and leaves a group call.
+func (w *WA) watchRoster(h *voip.CallHandle, done <-chan struct{}) {
+	defer recovered("participantes")
+	cur := map[string]string{}
+	first := true
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+		}
+		gs := h.GroupState()
+		if gs == nil {
+			continue
+		}
+		snap := gs.Snapshot()
+		if snap == nil {
+			continue
+		}
+		now := map[string]string{}
+		for _, p := range snap.Participants {
+			if !p.IsConnected() {
+				continue
+			}
+			j := p.JID
+			if p.PN != nil {
+				j = *p.PN
+			}
+			if w.isMe(j) || w.isMe(p.JID) {
+				continue
+			}
+			now[p.JID.ToNonAD().String()] = w.contactName(w.canon(j.ToNonAD()))
+		}
+		if !first && onCallSay != nil {
+			for k, n := range now {
+				if _, ok := cur[k]; !ok {
+					onCallSay(nameOr(n) + " entra en la llamada")
+				}
+			}
+			for k, n := range cur {
+				if _, ok := now[k]; !ok {
+					onCallSay(nameOr(n) + " sale de la llamada")
+				}
+			}
+		}
+		first = false
+		cur = now
+		logCall("participantes conectados: %d", len(now))
+	}
+}
+
+func nameOr(n string) string {
+	if n == "" {
+		return "Un participante"
+	}
+	return n
+}
+
+func (w *WA) isMe(j types.JID) bool {
+	id := w.cli.Store.ID
+	if id != nil && j.User == id.User {
+		return true
+	}
+	lid := w.cli.Store.GetLID()
+	return !lid.IsEmpty() && j.User == lid.User
+}
+
+// watchVideoEvents reacts to the other side starting video and asking for full pictures.
+func (w *WA) watchVideoEvents(h *voip.CallHandle, done <-chan struct{}) {
+	defer recovered("eventos de vídeo")
+	ev := h.TakeEvents()
+	if ev == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	go func() { <-done; cancel() }()
+	for {
+		e, err := ev.Recv(ctx)
+		if err != nil {
+			return
+		}
+		switch x := e.(type) {
+		case engine.VideoKeyframeNeededEvent:
+			if enc := camEnc.Load(); enc != nil {
+				enc.RequestKeyframe()
+			}
+		case engine.PeerVideoStateChangedEvent:
+			logCall("vídeo: estado de la otra parte %v, petición %v", x.State, x.UpgradeToken != nil)
+			if x.UpgradeToken != nil {
+				w.ensureVideoSink()
+				camState.mu.Lock()
+				src, sink := camState.src, camState.sink
+				camState.mu.Unlock()
+				actx, ac := context.WithTimeout(ctx, 10*time.Second)
+				err := h.AcceptVideo(actx, *x.UpgradeToken, src, sink)
+				ac()
+				if err != nil {
+					logCall("vídeo: no pude aceptar %v", err)
+					continue
+				}
+				camState.mu.Lock()
+				camState.started = true
+				camState.mu.Unlock()
+				if onCallSay != nil {
+					onCallSay("La otra persona ha pasado la llamada a vídeo")
+				}
+			}
+		}
+	}
 }

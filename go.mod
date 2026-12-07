@@ -3,6 +3,7 @@ module wachat
 go 1.27.0
 
 require (
+	github.com/gen2brain/h264 v0.1.3
 	github.com/kazzmir/opus-go v1.7.1
 	github.com/lxn/walk v0.0.0-20210112085537-c389da54e794
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e

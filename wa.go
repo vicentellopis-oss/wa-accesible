@@ -91,6 +91,7 @@ type callInfo struct {
 	Name    string
 	Ringing bool
 	Group   bool
+	Video   bool
 }
 
 func (w *WA) Start() error {
@@ -1029,7 +1030,7 @@ func (w *WA) handleCallOffer(e *events.CallOffer) {
 		name = w.chatName(w.canon(e.GroupJID))
 	}
 	w.callMu.Lock()
-	w.call = callInfo{Creator: creator, ID: e.CallID, Name: name, Ringing: true, Group: group}
+	w.call = callInfo{Creator: creator, ID: e.CallID, Name: name, Ringing: true, Group: group, Video: e.Data != nil && e.Data.GetChildByTag("video").Tag == "video"}
 	w.callMu.Unlock()
 	if !skipChat(chat) {
 		w.store(chat, "call-"+e.CallID, e.Timestamp, false, name, "[llamada entrante]", stSent, false)

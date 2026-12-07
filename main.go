@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.44"
+const appVersion = "0.47"
 
 type viewKind int
 
@@ -91,6 +92,7 @@ func main() {
 	}
 	cfg := loadSettings()
 	micWanted, outWanted = cfg.MicName, cfg.OutName
+	camWanted, camFlipWanted = cfg.CamName, cfg.CamFlip
 	quitting, hidden := false, startHidden
 	hotkeyNames := []string{}
 	var ni *walk.NotifyIcon
@@ -115,6 +117,7 @@ func main() {
 	var installNow func()
 	var syncArch func()
 	var pickMic func()
+	var pickCam func()
 	var pickOut func()
 	var toggleArchivedView func()
 	var archiveChat func(jid, name string, archive bool)
@@ -463,7 +466,7 @@ func main() {
 		var lb *walk.ListBox
 		var cancelBtn *walk.PushButton
 		choice := -1
-		items := []string{"Documento", "Foto o vídeo", "Audio", "Grabar nota de voz", "Elegir micrófono", "Elegir salida de audio"}
+		items := []string{"Documento", "Foto o vídeo", "Audio", "Grabar nota de voz", "Elegir micrófono", "Elegir salida de audio", "Elegir cámara"}
 		_, _ = Dialog{
 			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Adjuntar", MinSize: Size{Width: 300, Height: 220},
 			Layout: VBox{},
@@ -487,6 +490,9 @@ func main() {
 			input.SetFocus()
 		case 5:
 			pickOut()
+			input.SetFocus()
+		case 6:
+			pickCam()
 			input.SetFocus()
 		default:
 			sayVoice("Cancelado")
@@ -817,6 +823,7 @@ func main() {
 		}
 	}
 	var callDlg *walk.Dialog
+	onCallSay = func(s string) { ui(func() { sayVoice(s) }) }
 	var showCallWindow func(string)
 	var placeCall func()
 	closeCallWindow := func() {
@@ -838,7 +845,9 @@ func main() {
 		}()
 		var dlg *walk.Dialog
 		var info *walk.TextEdit
-		var muteBtn, hangBtn, upBtn, downBtn, micUpBtn, micDownBtn *walk.PushButton
+		var muteBtn, hangBtn, upBtn, downBtn, micUpBtn, micDownBtn, camBtn, vidBtn *walk.PushButton
+		var vidView *walk.ImageView
+		var vidOn bool
 		var start time.Time
 		label := func() string {
 			if t, act := wa.CallPhaseText(name); !act {
@@ -883,11 +892,31 @@ func main() {
 				}
 			}
 		}()
+		onVideoImage = func(img *image.RGBA) {
+			ui(func() {
+				if !vidOn || vidView == nil || callDlg == nil {
+					return
+				}
+				if bmp, err := walk.NewBitmapFromImageForDPI(img, 96); err == nil {
+					old := vidView.Image()
+					vidView.SetImage(bmp)
+					if old != nil {
+						old.Dispose()
+					}
+				}
+			})
+		}
+		wa.ensureVideoSink()
+		defer func() {
+			onVideoImage = nil
+			wa.setVideoShow(false)
+		}()
 		_, _ = Dialog{
 			AssignTo: &dlg, Title: label(), MinSize: Size{Width: 380, Height: 260},
 			Layout: VBox{},
 			Children: []Widget{
 				TextEdit{AssignTo: &info, ReadOnly: true, Text: label(), Accessibility: Accessibility{Name: "Estado de la llamada"}},
+				ImageView{AssignTo: &vidView, Visible: false, Mode: ImageViewModeZoom, MinSize: Size{Width: 320, Height: 240}, Accessibility: Accessibility{Name: "Vídeo recibido"}},
 				PushButton{AssignTo: &muteBtn, Text: "Silenciar micrófono", Accessibility: Accessibility{Name: "Silenciar micrófono"}, OnClicked: func() {
 					go func() {
 						defer recovered("silenciar")
@@ -906,6 +935,42 @@ func main() {
 							sayVoice(say)
 						})
 					}()
+				}},
+				PushButton{AssignTo: &camBtn, Text: "Activar cámara", Accessibility: Accessibility{Name: "Activar cámara"}, OnClicked: func() {
+					go func() {
+						defer recovered("cámara")
+						on, err := wa.ToggleCamera()
+						ui(func() {
+							if err != nil {
+								sayVoice("No he podido cambiar la cámara. " + err.Error())
+								return
+							}
+							t, say := "Activar cámara", "Cámara desactivada"
+							if on {
+								t, say = "Desactivar cámara", "Cámara activada"
+							}
+							camBtn.SetText(t)
+							camBtn.Accessibility().SetName(t)
+							sayVoice(say)
+						})
+					}()
+				}},
+				PushButton{AssignTo: &vidBtn, Text: "Mostrar vídeo", Accessibility: Accessibility{Name: "Mostrar vídeo"}, OnClicked: func() {
+					vidOn = !vidOn
+					t, say := "Mostrar vídeo", "Vídeo oculto"
+					if vidOn {
+						t, say = "Ocultar vídeo", "Vídeo visible. Aparece cuando la otra persona lo envía"
+					}
+					wa.setVideoShow(vidOn)
+					vidView.SetVisible(vidOn)
+					if vidOn {
+						dlg.SetSize(walk.Size{Width: 520, Height: 620})
+					} else {
+						dlg.SetSize(walk.Size{Width: 380, Height: 380})
+					}
+					vidBtn.SetText(t)
+					vidBtn.Accessibility().SetName(t)
+					sayVoice(say)
 				}},
 				PushButton{AssignTo: &upBtn, Text: "Subir volumen", Accessibility: Accessibility{Name: "Subir volumen"}, OnClicked: func() {
 					sayVoice(fmt.Sprintf("Volumen al %d por ciento", callVolume(25)))
@@ -934,10 +999,6 @@ func main() {
 			sayVoice("Abre primero el chat de la persona a la que quieres llamar")
 			return
 		}
-		if strings.HasSuffix(curChat, "@g.us") {
-			sayVoice("Las llamadas a grupos no están disponibles")
-			return
-		}
 		chat, name := curChat, curName
 		sayVoice("Llamando a " + name)
 		go func() {
@@ -960,6 +1021,60 @@ func main() {
 				showCallWindow(name)
 			})
 		}()
+	}
+	pickCam = func() {
+		defer func() {
+			if msg := recovered("Elegir cámara"); msg != "" {
+				sayVoice(msg)
+			}
+		}()
+		names, err := camList()
+		if err != nil {
+			sayVoice("No puedo listar las cámaras. " + err.Error())
+			return
+		}
+		if len(names) == 0 {
+			sayVoice("No hay ninguna cámara conectada")
+			return
+		}
+		items := append([]string{"La primera cámara de Windows"}, names...)
+		flipItem := "Imagen al derecho: pulsa para voltearla"
+		if cfg.CamFlip {
+			flipItem = "Imagen volteada: pulsa para ponerla al derecho"
+		}
+		items = append(items, flipItem)
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		choice := -1
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Elegir cámara", MinSize: Size{Width: 420, Height: 300},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: items, Accessibility: Accessibility{Name: "Cámara"},
+					OnItemActivated: func() { choice = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		switch {
+		case choice < 0:
+			return
+		case choice == len(items)-1:
+			cfg.CamFlip = !cfg.CamFlip
+			if cfg.CamFlip {
+				sayVoice("Imagen de la cámara volteada")
+			} else {
+				sayVoice("Imagen de la cámara al derecho")
+			}
+		case choice == 0:
+			cfg.CamName = ""
+			sayVoice("Cámara: la primera de Windows")
+		default:
+			cfg.CamName = names[choice-1]
+			sayVoice("Cámara: " + names[choice-1])
+		}
+		camWanted, camFlipWanted = cfg.CamName, cfg.CamFlip
+		cfg.save()
 	}
 	pickMic = func() {
 		devs := micList()
@@ -1327,6 +1442,27 @@ func main() {
 						}
 					})
 				}()
+			}
+		case walk.KeyK:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				go func() {
+					defer recovered("Ctrl+Mayús+K")
+					on, err := wa.ToggleCamera()
+					ui(func() {
+						switch {
+						case err != nil:
+							sayVoice("No he podido cambiar la cámara. " + err.Error())
+						case on:
+							sayVoice("Cámara activada")
+						default:
+							sayVoice("Cámara desactivada")
+						}
+					})
+				}()
+			}
+		case walk.KeyJ:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && pickCam != nil {
+				pickCam()
 			}
 		case walk.KeyU:
 			if walk.ModifiersDown()&walk.ModControl != 0 && installNow != nil {

@@ -19,6 +19,8 @@ type settings struct {
 	MicName     string `json:"microfono"`    // "" = Windows default
 	OutName     string `json:"salida_audio"`
 	PlaySpeed   int    `json:"velocidad_notas"` // percent, 0 = 100
+	CamName     string `json:"camara"`          // "" = first camera
+	CamFlip     bool   `json:"camara_volteada"`
 }
 
 func dataDir() string {
