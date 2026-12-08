@@ -207,3 +207,52 @@ func (w *WA) GroupMembers(chat string) (string, []string, error) {
 	sort.Slice(out, func(a, b int) bool { return fold(out[a]) < fold(out[b]) })
 	return gi.Name, out, nil
 }
+
+// GroupMentionables lists the other members of a group for @mentions. Contact carries the JID
+// to mention; Name is what appears after the @ in the compose box. Num is the number or id
+// that replaces the name in the text actually sent.
+type Mentionable struct {
+	Contact
+	Num string
+}
+
+func (w *WA) GroupMentionables(chat string) ([]Mentionable, error) {
+	j, err := types.ParseJID(chat)
+	if err != nil || j.Server != types.GroupServer {
+		return nil, errors.New("Esto no es un grupo")
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
+	defer cancel()
+	gi, err := w.cli.GetGroupInfo(ctx, j)
+	if err != nil {
+		return nil, errors.New("No he podido obtener los miembros del grupo")
+	}
+	var out []Mentionable
+	for _, p := range gi.Participants {
+		if w.cli.Store.ID != nil && (p.JID.User == w.cli.Store.ID.User || p.PhoneNumber.User == w.cli.Store.ID.User || (!w.cli.Store.GetLID().IsEmpty() && p.JID.User == w.cli.Store.GetLID().User)) {
+			continue
+		}
+		name := ""
+		for _, cand := range []types.JID{p.PhoneNumber, p.JID, p.LID} {
+			if name == "" && !cand.IsEmpty() {
+				name = w.contactName(cand)
+			}
+		}
+		if name == "" {
+			name = p.DisplayName
+		}
+		if name == "" && !p.PhoneNumber.IsEmpty() {
+			name = "+" + p.PhoneNumber.User
+		}
+		if name == "" {
+			continue
+		}
+		num := p.JID.User
+		if !p.PhoneNumber.IsEmpty() {
+			num = p.PhoneNumber.User
+		}
+		out = append(out, Mentionable{Contact: Contact{JID: p.JID.ToNonAD(), Name: name}, Num: num})
+	}
+	sort.Slice(out, func(a, b int) bool { return fold(out[a].Name) < fold(out[b].Name) })
+	return out, nil
+}

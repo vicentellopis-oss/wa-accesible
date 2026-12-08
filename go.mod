@@ -43,3 +43,4 @@ require (
 )
 
 replace github.com/w3nder/whatsmeow-voip => ./third_party/voip
+replace go.mau.fi/whatsmeow => ./third_party/whatsmeow

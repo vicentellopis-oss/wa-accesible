@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -178,21 +179,21 @@ func (r statusRow) Label() string {
 
 // PublishStatus posts a status. With path empty it is a text status; otherwise a photo,
 // video or audio with an optional caption. Who sees it follows the privacy setting of the account.
-func (w *WA) PublishStatus(text, path, caption string, done func(error)) {
+func (w *WA) PublishStatus(text, path, caption string, opt PubOpts, done func(error)) {
 	go func() {
 		defer func() {
 			if m := recovered("publicar estado"); m != "" && done != nil {
 				done(errors.New(m))
 			}
 		}()
-		err := w.publishStatus(text, path, caption)
+		err := w.publishStatus(text, path, caption, opt)
 		if done != nil {
 			done(err)
 		}
 	}()
 }
 
-func (w *WA) publishStatus(text, path, caption string) error {
+func (w *WA) publishStatus(text, path, caption string, opt PubOpts) error {
 	if w.cli == nil || !w.cli.IsConnected() {
 		return errors.New("no hay conexión con WhatsApp")
 	}
@@ -267,10 +268,45 @@ func (w *WA) publishStatus(text, path, caption string) error {
 			}}
 		}
 	}
+	shownText, shownCap := text, caption
+	if len(opt.Mentions) > 0 {
+		var ids []string
+		rep := func(s string) string {
+			for _, m := range opt.Mentions {
+				pj := w.canon(m.JID)
+				tok := "@" + m.Name
+				if strings.Contains(s, tok) {
+					s = strings.ReplaceAll(s, tok, "@"+pj.User)
+					ids = append(ids, pj.String())
+				}
+			}
+			return s
+		}
+		ci := &waE2E.ContextInfo{}
+		switch {
+		case msg.GetExtendedTextMessage() != nil:
+			msg.ExtendedTextMessage.Text = proto.String(rep(msg.ExtendedTextMessage.GetText()))
+			msg.ExtendedTextMessage.ContextInfo = ci
+		case msg.GetImageMessage() != nil && caption != "":
+			msg.ImageMessage.Caption = proto.String(rep(caption))
+			msg.ImageMessage.ContextInfo = ci
+		case msg.GetVideoMessage() != nil && caption != "":
+			msg.VideoMessage.Caption = proto.String(rep(caption))
+			msg.VideoMessage.ContextInfo = ci
+		}
+		ci.MentionedJID = ids
+	}
+	if opt.Audience != nil {
+		pubMuGlobal.Lock()
+		defer pubMuGlobal.Unlock()
+		w.cli.SetStatusRecipients(opt.Audience)
+		defer w.cli.SetStatusRecipients(nil)
+	}
 	id := w.cli.GenerateMessageID()
 	if _, err := w.cli.SendMessage(ctx, statusJID, msg, whatsmeow.SendRequestExtra{ID: id}); err != nil {
 		return errors.New("envío: " + err.Error())
 	}
+	text, caption = shownText, shownCap
 	kind, t := "text", text
 	switch {
 	case msg.GetImageMessage() != nil:
@@ -289,4 +325,161 @@ func (w *WA) publishStatus(text, path, caption string) error {
 		w.db.Exec(`INSERT OR REPLACE INTO media(chat,id,kind,name,path) VALUES(?,?,?,?,?)`, statusJID.String(), id, kind, filepath.Base(path), path)
 	}
 	return nil
+}
+
+// ---- own statuses: viewers and delete ----
+
+func (w *WA) initViewDB() {
+	w.db.Exec(`CREATE TABLE IF NOT EXISTS svw(id TEXT NOT NULL, viewer TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(id, viewer))`)
+}
+
+// handleStatusView stores who opened one of our statuses (read receipts that arrive while connected).
+func (w *WA) handleStatusView(e *events.Receipt) {
+	defer recovered("vista de estado")
+	if e.Type != types.ReceiptTypeRead && e.Type != types.ReceiptTypePlayed {
+		return
+	}
+	viewer := w.canon(e.Sender)
+	if viewer.IsEmpty() {
+		return
+	}
+	for _, id := range e.MessageIDs {
+		var mine int
+		if w.db.QueryRow(`SELECT mine FROM statuses WHERE id=?`, id).Scan(&mine) != nil || mine != 1 {
+			continue
+		}
+		res, err := w.db.Exec(`INSERT OR IGNORE INTO svw(id,viewer,ts) VALUES(?,?,?)`, id, viewer.String(), e.Timestamp.Unix())
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 && w.OnStatusView != nil {
+			w.OnStatusView(w.viewerName(viewer.String()))
+		}
+	}
+}
+
+func (w *WA) viewerName(j string) string {
+	pj, err := types.ParseJID(j)
+	if err != nil {
+		return j
+	}
+	if n := w.contactName(pj); n != "" {
+		return n
+	}
+	return "+" + pj.User
+}
+
+type viewRow struct {
+	Name string
+	TS   int64
+}
+
+// StatusViewers lists who has seen one of our statuses, in order of viewing.
+func (w *WA) StatusViewers(id string) []viewRow {
+	rs, err := w.db.Query(`SELECT viewer,ts FROM svw WHERE id=? ORDER BY ts`, id)
+	if err != nil {
+		return nil
+	}
+	type v struct {
+		j  string
+		ts int64
+	}
+	var raw []v
+	for rs.Next() {
+		var x v
+		rs.Scan(&x.j, &x.ts)
+		raw = append(raw, x)
+	}
+	rs.Close()
+	out := make([]viewRow, 0, len(raw))
+	for _, x := range raw {
+		out = append(out, viewRow{Name: w.viewerName(x.j), TS: x.ts})
+	}
+	return out
+}
+
+func (w *WA) StatusViewCount(id string) int {
+	var n int
+	w.db.QueryRow(`SELECT COUNT(*) FROM svw WHERE id=?`, id).Scan(&n)
+	return n
+}
+
+// MyStatuses returns our statuses of the last 24 hours, newest first.
+func (w *WA) MyStatuses() []statusRow {
+	var out []statusRow
+	for _, r := range w.StatusList() {
+		if r.Mine {
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].TS > out[j].TS })
+	return out
+}
+
+// DeleteStatus revokes one of our statuses for everyone. If WhatsApp refuses, the error is returned
+// and the status is kept, so the list never claims it is gone when it is not.
+func (w *WA) DeleteStatus(id string) error {
+	if w.cli == nil || !w.cli.IsConnected() {
+		return errors.New("no hay conexión con WhatsApp")
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, 60*time.Second)
+	defer cancel()
+	if _, err := w.cli.SendMessage(ctx, statusJID, w.cli.BuildRevoke(statusJID, types.EmptyJID, id)); err != nil {
+		return err
+	}
+	w.db.Exec(`DELETE FROM statuses WHERE id=?`, id)
+	w.db.Exec(`DELETE FROM svw WHERE id=?`, id)
+	w.db.Exec(`DELETE FROM media WHERE id=? AND chat=?`, id, statusJID.String())
+	return nil
+}
+
+// LocalRemoveStatus removes a status from this list only.
+func (w *WA) LocalRemoveStatus(id string) {
+	w.db.Exec(`DELETE FROM statuses WHERE id=?`, id)
+	w.db.Exec(`DELETE FROM svw WHERE id=?`, id)
+}
+
+func short(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}
+
+// PubOpts are the optional audience and mentions of one status.
+type PubOpts struct {
+	Audience []types.JID // nil = the account's own status privacy setting
+	Mentions []Contact
+}
+
+type Contact struct {
+	JID  types.JID
+	Name string
+}
+
+var pubMuGlobal sync.Mutex
+
+// StatusContacts lists the address-book contacts that statuses are sent to, sorted by name.
+func (w *WA) StatusContacts() []Contact {
+	if w.cli == nil || w.cli.Store.Contacts == nil {
+		return nil
+	}
+	all, err := w.cli.Store.Contacts.GetAllContacts(w.ctx)
+	if err != nil {
+		return nil
+	}
+	own := types.EmptyJID
+	if w.cli.Store.ID != nil {
+		own = w.cli.Store.ID.ToNonAD()
+	}
+	var out []Contact
+	for j, c := range all {
+		if c.FullName == "" || j.User == own.User || j.Server == types.GroupServer {
+			continue
+		}
+		out = append(out, Contact{JID: j, Name: c.FullName})
+	}
+	sort.Slice(out, func(a, b int) bool { return fold(out[a].Name) < fold(out[b].Name) })
+	return out
 }

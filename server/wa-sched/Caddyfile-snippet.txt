@@ -1,0 +1,4 @@
+# Si el servidor es Caddy, dentro del bloque de conecta.vicentellopis.es:
+handle_path /wa-sched/* {
+    reverse_proxy 127.0.0.1:8742
+}

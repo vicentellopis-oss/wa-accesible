@@ -50,6 +50,7 @@ type msgRow struct {
 	Status int
 	RID    int64
 	Sep    bool
+	Reacts string
 }
 
 // WA wraps whatsmeow and the local message store. Callbacks may be called from any goroutine.
@@ -76,7 +77,9 @@ type WA struct {
 	OnChats      func()
 	OnMsgs       func(chat string)
 	OnIncoming   func(chat, chatName, sender, text string)
+	OnReaction   func(chat, chatName, who, emoji, text string)
 	OnStatusPost func(name string)
+	OnStatusView func(name string)
 	OnStatus     func(chat, chatName string, status int)
 	WantOnline   atomic.Bool
 	OnTyping     func(chat, name string, composing, audio bool)
@@ -121,6 +124,10 @@ func (w *WA) Start() error {
 	}
 	w.db = db
 	w.initStatusDB()
+	w.initViewDB()
+	w.initReactDB()
+	w.db.Exec(`DROP TABLE IF EXISTS sched`)
+	os.Remove(filepath.Join(dataDir(), "programados.json"))
 	w.db.Exec(`CREATE TABLE IF NOT EXISTS ibtn(chat TEXT NOT NULL, id TEXT NOT NULL, proto BLOB, PRIMARY KEY(id, chat))`)
 	w.db.Exec(`CREATE TABLE IF NOT EXISTS rcpt(id TEXT PRIMARY KEY, chat TEXT NOT NULL, rawchat TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL, ts INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`)
 	cont, err := sqlstore.New(w.ctx, "sqlite", "file:"+filepath.Join(dir, "sesion.db")+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", waLog.Noop)
@@ -629,6 +636,9 @@ func (w *WA) handleMessage(e *events.Message, live bool) {
 	if !e.Info.IsFromMe && live {
 		w.db.Exec(`INSERT OR IGNORE INTO rcpt(id,chat,rawchat,sender,ts,done) VALUES(?,?,?,?,?,0)`, e.Info.ID, chat.String(), e.Info.Chat.String(), e.Info.Sender.String(), e.Info.Timestamp.Unix())
 	}
+	if w.handleReaction(chat, e, live) {
+		return
+	}
 	if pm := e.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_REVOKE && pm.GetKey() != nil {
 		w.db.Exec(`UPDATE msgs SET text='[mensaje eliminado]' WHERE chat=? AND id=?`, chat.String(), pm.GetKey().GetID())
 		w.db.Exec(`DELETE FROM ibtn WHERE chat=? AND id=?`, chat.String(), pm.GetKey().GetID())
@@ -754,6 +764,10 @@ func (w *WA) handleHistory(e *events.HistorySync) {
 }
 
 func (w *WA) handleReceipt(e *events.Receipt) {
+	if e.Chat == statusJID {
+		w.handleStatusView(e)
+		return
+	}
 	st := 0
 	switch e.Type {
 	case types.ReceiptTypeDelivered:
@@ -967,6 +981,11 @@ func (w *WA) Messages(chat string) []msgRow {
 	}
 	rows.Close()
 	w.fixSenders(chat, out)
+	if rt := w.reactionsText(chat); len(rt) > 0 {
+		for i := range out {
+			out[i].Reacts = rt[out[i].ID]
+		}
+	}
 	return out
 }
 
@@ -1042,10 +1061,14 @@ func (m msgRow) Line() string {
 		return "--- " + m.Text + " ---"
 	}
 	hm := time.Unix(m.TS, 0).Format("15:04")
-	if m.FromMe {
-		return fmt.Sprintf("Tú, %s: %s, %s", hm, m.Text, statusWord(m.Status))
+	rc := ""
+	if m.Reacts != "" {
+		rc = ". " + m.Reacts
 	}
-	return fmt.Sprintf("%s, %s: %s", m.Sender, hm, m.Text)
+	if m.FromMe {
+		return fmt.Sprintf("Tú, %s: %s, %s%s", hm, m.Text, statusWord(m.Status), rc)
+	}
+	return fmt.Sprintf("%s, %s: %s%s", m.Sender, hm, m.Text, rc)
 }
 
 // DeleteLocal removes a message from this app's local list only (not from the phone or the other person).
@@ -1059,7 +1082,7 @@ func (w *WA) DeleteLocal(chat, id string) {
 	}
 }
 
-func (w *WA) Send(chat, text string, reply *msgRow) {
+func (w *WA) Send(chat, text string, reply *msgRow, mentions ...Mentionable) {
 	j, err := types.ParseJID(chat)
 	if err != nil {
 		return
@@ -1076,7 +1099,23 @@ func (w *WA) Send(chat, text string, reply *msgRow) {
 		ctx, cancel := context.WithTimeout(w.ctx, 60*time.Second)
 		defer cancel()
 		msg := &waE2E.Message{Conversation: proto.String(text)}
-		if reply != nil && j.Server == types.DefaultUserServer {
+		if len(mentions) > 0 {
+			sent := text
+			var ids []string
+			for _, m := range mentions {
+				tok := "@" + m.Name
+				if strings.Contains(sent, tok) {
+					sent = strings.ReplaceAll(sent, tok, "@"+m.Num)
+					ids = append(ids, m.JID.String())
+				}
+			}
+			if len(ids) > 0 {
+				msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text:        proto.String(sent),
+					ContextInfo: &waE2E.ContextInfo{MentionedJID: ids},
+				}}
+			}
+		} else if reply != nil && j.Server == types.DefaultUserServer {
 			part := j.String()
 			if reply.FromMe && w.cli.Store.ID != nil {
 				part = w.cli.Store.ID.ToNonAD().String()

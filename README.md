@@ -30,7 +30,7 @@ Ver [PRIVACY.md](PRIVACY.md). En resumen: el programa solo habla con los servido
 
 ## Llamadas / Calls
 
-Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.52. / Voice, group and video calls, keyboard and NVDA first.
+Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.62. / Voice, group and video calls, keyboard and NVDA first.
 
 ## Code signing policy
 
@@ -53,3 +53,6 @@ MIT para el código propio (`LICENSE`). Componentes de terceros:
 - modernc.org/sqlite, BSD-3-Clause.
 
 Repositorio: https://github.com/vicentellopis-oss/wa-accesible
+
+## Mensajes programados
+El cliente no programa mensajes. Si lo necesitas, el repositorio incluye un servicio propio, [`server/wa-sched`](server/wa-sched/README.md), con su propia sesión de dispositivo vinculado, cola y API HTTPS con token. Se maneja desde un bot de Telegram que creas tú (@BotFather) y que habla con esa API; el bot no forma parte de este repositorio. Las versiones públicas no traen ninguna dirección de servidor.

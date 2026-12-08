@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"go.mau.fi/whatsmeow/types"
 	"sync"
 	"time"
 
@@ -14,7 +16,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.52"
+const appVersion = "0.62"
 
 type viewKind int
 
@@ -104,7 +106,9 @@ func main() {
 	var input, phoneEdit, codeEdit *walk.LineEdit
 	var status, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl *walk.Label
 	var callBtn *walk.PushButton
-	var sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn *walk.PushButton
+	var reactBtn *walk.PushButton
+	var showReact func()
+	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn *walk.PushButton
 	cm := &chatModel{}
 	mm := &msgModel{}
 	var clear *time.Timer
@@ -134,6 +138,8 @@ func main() {
 	archivedView := false
 	var newChat func()
 	var showMembers func()
+	var mentionChat func()
+	var chatMentions []Mentionable
 	var pickAttach func(title, filter string)
 	var attachMenu func()
 	var updatePresence func()
@@ -211,10 +217,12 @@ func main() {
 		input.SetVisible(ch)
 		sendBtn.SetVisible(ch)
 		attBtn.SetVisible(ch)
+		reactBtn.SetVisible(ch)
 		speedBtn.SetVisible(ch)
 		speedBtn.SetText(map[int]string{100: "Velocidad normal", 150: "Velocidad rápida", 200: "Velocidad muy rápida"}[speedPct()])
 		callBtn.SetVisible(ch && !strings.HasSuffix(curChat, "@g.us"))
 		memBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
+		menChatBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
 	}
 	refreshChats := func() {
 		sel := ""
@@ -1038,33 +1046,332 @@ func main() {
 			})
 		}()
 	}
+	var statusOwner walk.Form
+	ownerOf := func(f walk.Form) walk.Form {
+		if f != nil {
+			return f
+		}
+		return mw
+	}
 	var publishStatusDlg func()
+	var myStatuses func()
+	// pickContacts shows a searchable list of contacts. Espacio marks, Intro accepts, Escape cancels.
+	pickContacts := func(owner walk.Form, title, hint string, contacts []Contact, marked map[string]bool) bool {
+		var dlg *walk.Dialog
+		var search *walk.LineEdit
+		var lb *walk.ListBox
+		var okBtn, cancelBtn *walk.PushButton
+		var shown []int
+		accepted := false
+		build := func() []string {
+			q := fold(strings.TrimSpace(search.Text()))
+			shown = shown[:0]
+			var out []string
+			for i, c := range contacts {
+				if q != "" && !strings.Contains(fold(c.Name), q) {
+					continue
+				}
+				shown = append(shown, i)
+				if marked[c.JID.String()] {
+					out = append(out, "Marcado: "+c.Name)
+				} else {
+					out = append(out, c.Name)
+				}
+			}
+			if len(out) == 0 {
+				out = []string{"Ningún contacto coincide"}
+			}
+			return out
+		}
+		reload := func(keep int) {
+			lb.SetModel(build())
+			if keep >= len(shown) {
+				keep = len(shown) - 1
+			}
+			if keep >= 0 {
+				lb.SetCurrentIndex(keep)
+			}
+		}
+		count := func() int {
+			n := 0
+			for _, v := range marked {
+				if v {
+					n++
+				}
+			}
+			return n
+		}
+		toggle := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(shown) {
+				return
+			}
+			k := contacts[shown[i]].JID.String()
+			marked[k] = !marked[k]
+			if !marked[k] {
+				delete(marked, k)
+				sayVoice("No marcado")
+			} else {
+				sayVoice("Marcado")
+			}
+			reload(i)
+		}
+		accept := func() {
+			if count() == 0 {
+				i := lb.CurrentIndex()
+				if i >= 0 && i < len(shown) {
+					marked[contacts[shown[i]].JID.String()] = true
+				}
+			}
+			accepted = true
+			dlg.Accept()
+		}
+		sayVoice(hint)
+		initial := make([]string, len(contacts))
+		for i, c := range contacts {
+			shown = append(shown, i)
+			initial[i] = c.Name
+			if marked[c.JID.String()] {
+				initial[i] = "Marcado: " + c.Name
+			}
+		}
+		_, _ = Dialog{
+			AssignTo: &dlg, DefaultButton: &okBtn, CancelButton: &cancelBtn, Title: title, MinSize: Size{Width: 440, Height: 400},
+			Layout: VBox{},
+			Children: []Widget{
+				LineEdit{AssignTo: &search, Accessibility: Accessibility{Name: "Buscar contacto"}, OnTextChanged: func() {
+					if lb != nil {
+						reload(0)
+					}
+				}},
+				ListBox{AssignTo: &lb, Model: initial, Accessibility: Accessibility{Name: "Contactos. Espacio marca, Intro acepta"},
+					OnItemActivated: accept,
+					OnKeyDown: func(k walk.Key) {
+						if k == walk.KeySpace {
+							toggle()
+						}
+					}},
+				PushButton{AssignTo: &okBtn, Text: "Aceptar", Accessibility: Accessibility{Name: "Aceptar"}, OnClicked: accept},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+			OnBoundsChanged: nil,
+		}.Run(owner)
+		return accepted
+	}
+	mentionChat = func() {
+		defer recovered("Mencionar")
+		chat := curChat
+		if !strings.HasSuffix(chat, "@g.us") {
+			sayVoice("Solo se puede mencionar en grupos")
+			return
+		}
+		sayVoice("Buscando miembros")
+		go func() {
+			defer recovered("miembros para mencionar")
+			ms, err := wa.GroupMentionables(chat)
+			ui(func() {
+				if err != nil {
+					sayVoice(err.Error())
+					return
+				}
+				if len(ms) == 0 {
+					sayVoice("No hay a quién mencionar")
+					return
+				}
+				cs := make([]Contact, len(ms))
+				byJ := map[string]Mentionable{}
+				for i, m := range ms {
+					cs[i] = m.Contact
+					byJ[m.JID.String()] = m
+				}
+				mk := map[string]bool{}
+				if !pickContacts(mw, "Mencionar", "Marca con Espacio a quién mencionar. Intro acepta", cs, mk) {
+					input.SetFocus()
+					return
+				}
+				add := ""
+				for _, c := range cs {
+					if mk[c.JID.String()] {
+						chatMentions = append(chatMentions, byJ[c.JID.String()])
+						add += "@" + c.Name + " "
+					}
+				}
+				cur := input.Text()
+				if strings.TrimSpace(cur) != "" && !strings.HasSuffix(cur, " ") {
+					cur += " "
+				}
+				input.SetText(cur + add)
+				input.SetFocus()
+				input.SetTextSelection(len(input.Text()), len(input.Text()))
+				sayVoice("Mencionado: " + strings.TrimSpace(add))
+			})
+		}()
+	}
 	publishStatusDlg = func() {
 		var dlg *walk.Dialog
 		var te *walk.TextEdit
-		var okBtn, fileBtn, cancelBtn *walk.PushButton
+		var cb *walk.ComboBox
+		var okBtn, fileBtn, cancelBtn, whoBtn, menBtn *walk.PushButton
+		contacts := wa.StatusContacts()
+		byJID := map[string]Contact{}
+		for _, c := range contacts {
+			byJID[c.JID.String()] = c
+		}
+		marked := map[string]bool{}
+		for _, j := range cfg.StatusList {
+			if _, ok := byJID[j]; ok {
+				marked[j] = true
+			}
+		}
+		var mentions []Contact
+		modeNames := []string{"Como en el móvil", "Mis contactos excepto...", "Solo con..."}
+		// audience returns the recipients for this status (nil = phone setting) and a spoken summary.
+		audience := func() ([]types.JID, string) {
+			switch cfg.StatusPriv {
+			case 1:
+				var out []types.JID
+				ex := 0
+				for _, c := range contacts {
+					if marked[c.JID.String()] {
+						ex++
+						continue
+					}
+					out = append(out, c.JID)
+				}
+				return out, fmt.Sprintf("Se publicará para %d contactos, todos menos %d", len(out), ex)
+			case 2:
+				var out []types.JID
+				for _, c := range contacts {
+					if marked[c.JID.String()] {
+						out = append(out, c.JID)
+					}
+				}
+				return out, fmt.Sprintf("Se publicará solo para %d contactos", len(out))
+			}
+			return nil, "Se publicará con el ajuste de privacidad del móvil"
+		}
+		saveMarks := func() {
+			cfg.StatusList = cfg.StatusList[:0]
+			for k := range marked {
+				cfg.StatusList = append(cfg.StatusList, k)
+			}
+			cfg.save()
+		}
 		publish := func(path string) {
 			txt := ""
 			if te != nil {
 				txt = te.Text()
 			}
+			aud, summary := audience()
+			if cfg.StatusPriv == 2 && len(aud) == 0 {
+				sayVoice("Has elegido solo con..., pero no hay nadie marcado. Pulsa Elegir contactos")
+				return
+			}
+			var ms []Contact
+			for _, m := range mentions {
+				if strings.Contains(txt, "@"+m.Name) {
+					ms = append(ms, m)
+				}
+			}
+			opt := PubOpts{Audience: aud, Mentions: ms}
 			dlg.Accept()
-			sayVoice("Publicando estado")
-			wa.PublishStatus(txt, path, strings.TrimSpace(txt), func(err error) {
+			sayVoice(summary + ". Publicando")
+			var finish func(error, PubOpts)
+			finish = func(err error, o PubOpts) {
 				ui(func() {
-					if err != nil {
-						sayVoice("No he podido publicar el estado. " + err.Error())
-					} else {
+					if err == nil {
 						sayVoice("Estado publicado")
+						return
 					}
+					if o.Audience == nil {
+						sayVoice("No he podido publicar el estado. " + err.Error())
+						return
+					}
+					// WhatsApp refused the chosen audience. Never widen it without asking.
+					var d4 *walk.Dialog
+					var yes, no *walk.PushButton
+					ok := false
+					sayVoice("WhatsApp no ha aceptado esa audiencia. ¿Publicar con el ajuste de privacidad del móvil? Cancelar es lo predeterminado")
+					_, _ = Dialog{
+						AssignTo: &d4, DefaultButton: &no, CancelButton: &no, Title: "Audiencia no aceptada", MinSize: Size{Width: 400, Height: 200},
+						Layout: VBox{},
+						Children: []Widget{
+							TextEdit{ReadOnly: true, Text: "WhatsApp no ha aceptado la audiencia elegida: " + err.Error() + ". ¿Publicar con el ajuste de privacidad del móvil? Lo verá quien el móvil tenga permitido.", Accessibility: Accessibility{Name: "Aviso"}},
+							PushButton{AssignTo: &yes, Text: "Publicar con el ajuste del móvil", Accessibility: Accessibility{Name: "Publicar con el ajuste del móvil"}, OnClicked: func() { ok = true; d4.Accept() }},
+							PushButton{AssignTo: &no, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { d4.Cancel() }},
+						},
+					}.Run(mw)
+					if !ok {
+						sayVoice("No publicado")
+						return
+					}
+					o.Audience = nil
+					sayVoice("Publicando con el ajuste del móvil")
+					wa.PublishStatus(txt, path, strings.TrimSpace(txt), o, func(e2 error) { finish(e2, o) })
 				})
-			})
+			}
+			wa.PublishStatus(txt, path, strings.TrimSpace(txt), opt, func(err error) { finish(err, opt) })
+		}
+		chooseWho := func() {
+			if cfg.StatusPriv == 0 {
+				sayVoice("Con la opción como en el móvil no hay lista que elegir")
+				return
+			}
+			hint := "Marca con Espacio los contactos que NO lo verán. Intro acepta"
+			if cfg.StatusPriv == 2 {
+				hint = "Marca con Espacio los contactos que SÍ lo verán. Intro acepta"
+			}
+			if len(contacts) == 0 {
+				sayVoice("No hay contactos sincronizados")
+				return
+			}
+			if pickContacts(dlg, "Elegir contactos", hint, contacts, marked) {
+				saveMarks()
+				_, s := audience()
+				sayVoice(s)
+			}
+		}
+		pickMention := func() {
+			if len(contacts) == 0 {
+				sayVoice("No hay contactos sincronizados")
+				return
+			}
+			mk := map[string]bool{}
+			if pickContacts(dlg, "Mencionar", "Marca con Espacio a quién mencionar. Intro acepta", contacts, mk) {
+				add := ""
+				for _, c := range contacts {
+					if mk[c.JID.String()] {
+						mentions = append(mentions, c)
+						add += "@" + c.Name + " "
+					}
+				}
+				te.SetText(strings.TrimRight(te.Text(), " ") + func() string {
+					if strings.TrimSpace(te.Text()) == "" {
+						return add
+					}
+					return " " + add
+				}())
+				te.SetFocus()
+				te.SetTextSelection(len(te.Text()), len(te.Text()))
+				sayVoice("Mencionado: " + strings.TrimSpace(add))
+			}
 		}
 		_, _ = Dialog{
-			AssignTo: &dlg, DefaultButton: &okBtn, CancelButton: &cancelBtn, Title: "Publicar estado", MinSize: Size{Width: 440, Height: 280},
+			AssignTo: &dlg, DefaultButton: &okBtn, CancelButton: &cancelBtn, Title: "Publicar estado", MinSize: Size{Width: 440, Height: 340},
 			Layout: VBox{},
 			Children: []Widget{
 				TextEdit{AssignTo: &te, Accessibility: Accessibility{Name: "Texto del estado"}},
+				ComboBox{AssignTo: &cb, Model: modeNames, CurrentIndex: cfg.StatusPriv, Accessibility: Accessibility{Name: "Quién lo ve"},
+					OnCurrentIndexChanged: func() {
+						if cb == nil || cb.CurrentIndex() < 0 {
+							return
+						}
+						cfg.StatusPriv = cb.CurrentIndex()
+						cfg.save()
+						whoBtn.SetEnabled(cfg.StatusPriv != 0)
+					}},
+				PushButton{AssignTo: &whoBtn, Text: "Elegir contactos", Enabled: cfg.StatusPriv != 0, Accessibility: Accessibility{Name: "Elegir contactos para la privacidad"}, OnClicked: chooseWho},
+				PushButton{AssignTo: &menBtn, Text: "Mencionar", Accessibility: Accessibility{Name: "Mencionar a alguien"}, OnClicked: pickMention},
 				PushButton{AssignTo: &okBtn, Text: "Publicar texto", Accessibility: Accessibility{Name: "Publicar texto"}, OnClicked: func() {
 					if strings.TrimSpace(te.Text()) == "" {
 						sayVoice("Escribe primero el texto del estado")
@@ -1084,7 +1391,160 @@ func main() {
 				}},
 				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
 			},
-		}.Run(mw)
+		}.Run(ownerOf(statusOwner))
+	}
+	myStatuses = func() {
+		defer func() {
+			if msg := recovered("Mis estados"); msg != "" {
+				sayVoice(msg)
+			}
+		}()
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var closeBtn, notBtn *walk.PushButton
+		rows := wa.MyStatuses()
+		labels := func() []string {
+			out := make([]string, len(rows))
+			for i, r := range rows {
+				hm := time.Unix(r.TS, 0).Format("15:04")
+				if time.Unix(r.TS, 0).YearDay() != time.Now().YearDay() {
+					hm = "ayer " + hm
+				}
+				s := hm
+				switch r.Kind {
+				case "image":
+					s += ", foto"
+				case "video":
+					s += ", vídeo"
+				case "audio":
+					s += ", audio"
+				}
+				if t := strings.TrimSpace(r.Text); t != "" {
+					s += ": " + short(t, 50)
+				}
+				n := wa.StatusViewCount(r.ID)
+				switch n {
+				case 0:
+					s += ", sin vistas"
+				case 1:
+					s += ", 1 vista"
+				default:
+					s += fmt.Sprintf(", %d vistas", n)
+				}
+				out[i] = s
+			}
+			if len(out) == 0 {
+				out = []string{"No tienes estados en las últimas 24 horas"}
+			}
+			return out
+		}
+		refresh := func(keep int) {
+			rows = wa.MyStatuses()
+			lb.SetModel(labels())
+			if keep >= len(rows) {
+				keep = len(rows) - 1
+			}
+			if keep >= 0 {
+				lb.SetCurrentIndex(keep)
+			}
+		}
+		viewers := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(rows) {
+				return
+			}
+			vs := wa.StatusViewers(rows[i].ID)
+			if len(vs) == 0 {
+				sayVoice("Nadie lo ha visto todavía, o no lo sabemos: solo cuentan los que tienen activadas las confirmaciones de lectura y se vieron con la aplicación conectada")
+				return
+			}
+			names := make([]string, len(vs))
+			for k, v := range vs {
+				names[k] = v.Name + ", " + time.Unix(v.TS, 0).Format("15:04")
+			}
+			var d2 *walk.Dialog
+			var c2 *walk.PushButton
+			sayVoice(fmt.Sprintf("Visto por %d. Flechas para recorrer, Escape cierra", len(vs)))
+			_, _ = Dialog{
+				AssignTo: &d2, CancelButton: &c2, Title: "Quién ha visto el estado", MinSize: Size{Width: 400, Height: 300},
+				Layout: VBox{},
+				Children: []Widget{
+					ListBox{Model: names, Accessibility: Accessibility{Name: "Han visto el estado"}},
+					PushButton{AssignTo: &c2, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { d2.Cancel() }},
+				},
+			}.Run(dlg)
+		}
+		del := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(rows) {
+				return
+			}
+			r := rows[i]
+			var d3 *walk.Dialog
+			var yes, no *walk.PushButton
+			ok := false
+			sayVoice("¿Borrar este estado para todos? Cancelar es lo predeterminado")
+			_, _ = Dialog{
+				AssignTo: &d3, DefaultButton: &no, CancelButton: &no, Title: "Borrar estado", MinSize: Size{Width: 380, Height: 180},
+				Layout: VBox{},
+				Children: []Widget{
+					TextEdit{ReadOnly: true, Text: "¿Borrar este estado para todos? " + short(r.Text, 120), Accessibility: Accessibility{Name: "Estado a borrar"}},
+					PushButton{AssignTo: &yes, Text: "Borrar para todos", Accessibility: Accessibility{Name: "Borrar para todos"}, OnClicked: func() { ok = true; d3.Accept() }},
+					PushButton{AssignTo: &no, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { d3.Cancel() }},
+				},
+			}.Run(dlg)
+			lb.SetFocus()
+			if !ok {
+				sayVoice("Cancelado")
+				return
+			}
+			sayVoice("Borrando")
+			go func() {
+				defer recovered("borrar estado")
+				err := wa.DeleteStatus(r.ID)
+				ui(func() {
+					if err != nil {
+						sayVoice("WhatsApp no ha aceptado el borrado: " + err.Error() + ". El estado sigue en tu lista")
+						return
+					}
+					sayVoice("Estado borrado")
+					refresh(i)
+				})
+			}()
+		}
+		toggleText := func() string {
+			if cfg.ViewVoice {
+				return "Avisar cuando vean mis estados: activado"
+			}
+			return "Avisar cuando vean mis estados: desactivado"
+		}
+		if len(rows) == 0 {
+			sayVoice("No tienes estados en las últimas 24 horas")
+		} else {
+			sayVoice(fmt.Sprintf("%d estados tuyos. Intro dice quién lo ha visto, Suprimir lo borra, Escape cierra", len(rows)))
+		}
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &closeBtn, Title: "Mis estados", MinSize: Size{Width: 520, Height: 340},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Mis estados. Intro: quién lo ha visto. Suprimir: borrar"},
+					OnItemActivated: viewers,
+					OnKeyDown: func(k walk.Key) {
+						if k == walk.KeyDelete {
+							del()
+						}
+					}},
+				PushButton{Text: "Quién lo ha visto", Accessibility: Accessibility{Name: "Quién ha visto el estado seleccionado"}, OnClicked: viewers},
+				PushButton{Text: "Borrar estado", Accessibility: Accessibility{Name: "Borrar el estado seleccionado"}, OnClicked: del},
+				PushButton{AssignTo: &notBtn, Text: toggleText(), Accessibility: Accessibility{Name: "Avisar cuando vean mis estados"}, OnClicked: func() {
+					cfg.ViewVoice = !cfg.ViewVoice
+					cfg.save()
+					notBtn.SetText(toggleText())
+					sayVoice(toggleText())
+				}},
+				PushButton{AssignTo: &closeBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(ownerOf(statusOwner))
 	}
 	showStatuses = func() {
 		defer func() {
@@ -1095,6 +1555,8 @@ func main() {
 		var dlg *walk.Dialog
 		var lb *walk.ListBox
 		var pubBtn, closeBtn *walk.PushButton
+		statusOwner = nil
+		defer func() { statusOwner = nil }()
 		rows := wa.StatusList()
 		labels := func() []string {
 			out := make([]string, len(rows))
@@ -1166,7 +1628,8 @@ func main() {
 			Layout: VBox{},
 			Children: []Widget{
 				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Estados"}, OnItemActivated: open},
-				PushButton{AssignTo: &pubBtn, Text: "Publicar estado", Accessibility: Accessibility{Name: "Publicar estado"}, OnClicked: func() { publishStatusDlg() }},
+				PushButton{AssignTo: &pubBtn, Text: "Publicar estado", Accessibility: Accessibility{Name: "Publicar estado"}, OnClicked: func() { statusOwner = dlg; publishStatusDlg(); refresh(lb.CurrentIndex()); lb.SetFocus() }},
+				PushButton{Text: "Mis estados", Accessibility: Accessibility{Name: "Mis estados. Ver quién los ha visto y borrarlos"}, OnClicked: func() { statusOwner = dlg; myStatuses(); refresh(lb.CurrentIndex()); lb.SetFocus() }},
 				PushButton{AssignTo: &closeBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
 			},
 		}.Run(mw)
@@ -1387,7 +1850,8 @@ func main() {
 			return
 		}
 		input.SetText("")
-		wa.Send(curChat, t, replyTo)
+		wa.Send(curChat, t, replyTo, chatMentions...)
+		chatMentions = nil
 		if replyTo != nil {
 			replyTo = nil
 			input.Accessibility().SetName("Escribir mensaje a " + curName)
@@ -1504,6 +1968,66 @@ func main() {
 		default:
 			sayVoice("Cancelado")
 		}
+	}
+	showReact = func() {
+		defer func() {
+			if msg := recovered("reaccionar"); msg != "" {
+				sayVoice(msg)
+			}
+		}()
+		r := selRow()
+		if r == nil {
+			sayVoice("Selecciona un mensaje en la lista para reaccionar")
+			return
+		}
+		chat := curChat
+		rr := *r
+		items := make([]string, len(emojiList))
+		for i, e := range emojiList {
+			if e.Emoji == "" {
+				items[i] = e.Name
+			} else {
+				items[i] = e.Name + " " + e.Emoji
+			}
+		}
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		pick := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(emojiList) {
+				return
+			}
+			e := emojiList[i]
+			dlg.Accept()
+			go func() {
+				defer recovered("enviar reacción")
+				err := wa.React(chat, rr.ID, rr.FromMe, e.Emoji)
+				ui(func() {
+					switch {
+					case err != nil:
+						sayVoice("No he podido reaccionar. " + err.Error())
+					case e.Emoji == "":
+						sayVoice("Reacción quitada")
+					default:
+						sayVoice("Reacción enviada: " + e.Name)
+					}
+				})
+			}()
+		}
+		cur := wa.MyReaction(chat, rr.ID)
+		sayVoice("Reaccionar. Flechas para elegir, Intro para enviar, Escape cancela")
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Reaccionar", MinSize: Size{Width: 360, Height: 360},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: items, Accessibility: Accessibility{Name: "Reacciones"}, OnItemActivated: pick},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+			OnBoundsChanged: nil,
+		}.Run(mw)
+		_ = cur
+		msgLB.SetFocus()
 	}
 	showButtons = func(r msgRow) {
 		defer func() {
@@ -1739,6 +2263,10 @@ func main() {
 					})
 				}()
 			}
+		case walk.KeyH:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && view == vChat && showReact != nil {
+				showReact()
+			}
 		case walk.KeyB:
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && toggleReceipts != nil {
 				toggleReceipts()
@@ -1763,6 +2291,10 @@ func main() {
 						}
 					})
 				}()
+			}
+		case walk.KeyI:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && view == vChat && mentionChat != nil {
+				mentionChat()
 			}
 		case walk.KeyJ:
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && pickCam != nil {
@@ -1953,6 +2485,23 @@ func main() {
 				pendMu.Unlock()
 				ui(func() { refreshMsgs(false) })
 			})
+		})
+	}
+	wa.OnReaction = func(chat, chatName, who, emoji, text string) {
+		ui(func() {
+			if len([]rune(text)) > 40 {
+				text = string([]rune(text)[:40]) + "…"
+			}
+			if chat == curChat && view == vChat {
+				speak(who + " reacciona " + emoji + " a: " + text)
+			}
+		})
+	}
+	wa.OnStatusView = func(name string) {
+		ui(func() {
+			if cfg.ViewVoice {
+				speak(name + " ha visto tu estado")
+			}
 		})
 	}
 	wa.OnIncoming = func(chat, chatName, sender, text string) {
@@ -2148,6 +2697,7 @@ func main() {
 					Action{Text: "Copiar mensaje", OnTriggered: func() { actCopyMsg() }},
 					Action{Text: "Copiar solo el texto", OnTriggered: func() { actCopyText() }},
 					Action{Text: "Responder", OnTriggered: func() { actReply() }},
+					Action{Text: "Reaccionar", OnTriggered: func() { showReact() }},
 					Action{Text: "Botones del mensaje", OnTriggered: func() {
 						if r := selRow(); r != nil {
 							showButtons(*r)
@@ -2162,7 +2712,9 @@ func main() {
 			PushButton{AssignTo: &sendBtn, Text: "Enviar", Visible: false, Accessibility: Accessibility{Name: "Enviar"}, OnClicked: send},
 			PushButton{AssignTo: &callBtn, Text: "Llamar", Visible: false, Accessibility: Accessibility{Name: "Llamar"}, OnClicked: func() { placeCall() }},
 			PushButton{AssignTo: &speedBtn, Text: "Velocidad normal", Visible: false, Accessibility: Accessibility{Name: "Velocidad de las notas de voz"}, OnClicked: func() { toggleSpeed() }},
+			PushButton{AssignTo: &reactBtn, Text: "Reaccionar", Visible: false, Accessibility: Accessibility{Name: "Reaccionar al mensaje seleccionado"}, OnClicked: func() { showReact() }},
 			PushButton{AssignTo: &attBtn, Text: "Adjuntar", Visible: false, Accessibility: Accessibility{Name: "Adjuntar"}, OnClicked: func() { attachMenu() }},
+			PushButton{AssignTo: &menChatBtn, Text: "Mencionar", Visible: false, Accessibility: Accessibility{Name: "Mencionar a alguien del grupo. Control Mayúsculas I"}, OnClicked: func() { mentionChat() }},
 			PushButton{AssignTo: &memBtn, Text: "Miembros del grupo", Visible: false, Accessibility: Accessibility{Name: "Miembros del grupo"}, OnClicked: func() { showMembers() }},
 			Label{AssignTo: &status, Text: "", Accessibility: Accessibility{Name: "Estado"}},
 		},
@@ -2185,7 +2737,7 @@ func main() {
 			return
 		}
 		mw.SetFont(f)
-		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn, pairBtn} {
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, pairBtn} {
 			w.SetFont(f)
 		}
 	}
