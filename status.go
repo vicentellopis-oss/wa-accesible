@@ -49,6 +49,21 @@ func (w *WA) handleStatus(e *events.Message) {
 		kind, text = "video", m.GetVideoMessage().GetCaption()
 	case m.GetAudioMessage() != nil:
 		kind = "audio"
+	case m.GetMusicMessage() != nil:
+		kind = "music"
+		if em := m.GetMusicMessage().GetEmbeddedMusic(); em != nil {
+			text = em.GetTitle()
+			if em.GetAuthor() != "" {
+				if text != "" {
+					text += ", de " + em.GetAuthor()
+				} else {
+					text = em.GetAuthor()
+				}
+			}
+		}
+		if text == "" {
+			text = "Música"
+		}
 	default:
 		kind, text = "text", textOf(m)
 		if text == "" {
@@ -167,6 +182,8 @@ func (r statusRow) Label() string {
 		s += ", vídeo"
 	case "audio":
 		s += ", audio"
+	case "music":
+		s += ", música"
 	}
 	if t := strings.TrimSpace(r.Text); t != "" {
 		if len([]rune(t)) > 70 {

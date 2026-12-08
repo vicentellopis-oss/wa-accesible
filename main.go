@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.81"
+const appVersion = "0.82"
 
 type viewKind int
 
@@ -1732,6 +1733,18 @@ func main() {
 				refresh(i)
 				return
 			}
+			if r.Kind == "music" {
+				if cfg.YTMusic {
+					sayVoice("Buscando en YouTube: " + r.Text)
+					if err := openFile("https://www.youtube.com/results?search_query=" + url.QueryEscape(r.Text)); err != nil {
+						sayVoice("No he podido abrir el navegador. " + err.Error())
+					}
+				} else {
+					sayVoice("Música: " + r.Text + ". La búsqueda en YouTube está desactivada; la activas con Control+Mayús+Y")
+				}
+				refresh(i)
+				return
+			}
 			intro := r.Name
 			if strings.TrimSpace(r.Text) != "" {
 				intro += ". " + r.Text
@@ -2520,6 +2533,10 @@ func main() {
 			}
 		case walk.KeyF11:
 			toggle(&cfg.Balloon, "Globo de aviso en segundo plano")
+		case walk.KeyY:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				toggle(&cfg.YTMusic, "Buscar la música de los estados en YouTube")
+			}
 		case walk.KeyF:
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
 				toggle(&cfg.VerbalBG, "Verbalizar avisos en segundo plano")
