@@ -23,6 +23,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	_ "modernc.org/sqlite"
 )
 
@@ -649,13 +650,55 @@ func textOf(m *waE2E.Message) string {
 		return "[ubicación]"
 	case m.GetContactMessage() != nil:
 		return "[contacto] " + m.GetContactMessage().GetDisplayName()
+	case m.GetAlbumMessage() != nil:
+		return "[Álbum de fotos o vídeos]"
+	case m.GetMusicMessage() != nil:
+		t := "[Música]"
+		if em := m.GetMusicMessage().GetEmbeddedMusic(); em != nil {
+			switch {
+			case em.GetTitle() != "" && em.GetAuthor() != "":
+				t = "[Música: " + em.GetTitle() + ", de " + em.GetAuthor() + "]"
+			case em.GetTitle() != "":
+				t = "[Música: " + em.GetTitle() + "]"
+			}
+		}
+		return t
+	case m.GetStatusMentionMessage() != nil, m.GetGroupStatusMentionMessage() != nil:
+		return "[Te menciona en un estado]"
+	case m.GetQuestionMessage() != nil:
+		return "[Pregunta en un estado]"
+	case m.GetPollCreationMessage() != nil, m.GetPollCreationMessageV2() != nil, m.GetPollCreationMessageV3() != nil, m.GetPollCreationMessageV5() != nil, m.GetPollCreationMessageV6() != nil:
+		if n := pollName(m); n != "" {
+			return "[Encuesta] " + n
+		}
+		return "[Encuesta]"
 	case m.GetReactionMessage() != nil, m.GetProtocolMessage() != nil:
 		return ""
 	}
 	if l := interactiveLabel(m); l != "" {
 		return l
 	}
+	logCall("tipo de mensaje no reconocido: %s", msgTypes(m))
 	return "[mensaje no compatible]"
+}
+
+func pollName(m *waE2E.Message) string {
+	for _, p := range []*waE2E.PollCreationMessage{m.GetPollCreationMessage(), m.GetPollCreationMessageV2(), m.GetPollCreationMessageV3(), m.GetPollCreationMessageV5(), m.GetPollCreationMessageV6()} {
+		if p != nil && p.GetName() != "" {
+			return p.GetName()
+		}
+	}
+	return ""
+}
+
+// msgTypes lista los campos del mensaje (solo nombres, sin contenido) para el log.
+func msgTypes(m *waE2E.Message) string {
+	var parts []string
+	m.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		parts = append(parts, string(fd.Name()))
+		return true
+	})
+	return strings.Join(parts, ",")
 }
 
 func (w *WA) store(chat types.JID, id string, ts time.Time, fromMe bool, sender, text string, status int, live bool) {
