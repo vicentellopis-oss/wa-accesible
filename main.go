@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.82"
+const appVersion = "0.83"
 
 type viewKind int
 
@@ -1770,6 +1770,98 @@ func main() {
 			}()
 			refresh(i)
 		}
+		reactStatus := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(rows) {
+				sayVoice("Elige un estado en la lista")
+				return
+			}
+			r := rows[i]
+			if r.Mine {
+				sayVoice("No puedes reaccionar a tu propio estado")
+				return
+			}
+			items := make([]string, len(emojiList))
+			for j, e := range emojiList {
+				if e.Emoji == "" {
+					items[j] = e.Name
+				} else {
+					items[j] = e.Name + " " + e.Emoji
+				}
+			}
+			var rdlg *walk.Dialog
+			var rlb *walk.ListBox
+			var rcancel *walk.PushButton
+			pick := func() {
+				j := rlb.CurrentIndex()
+				if j < 0 || j >= len(emojiList) {
+					return
+				}
+				e := emojiList[j]
+				rdlg.Accept()
+				go func() {
+					defer recovered("reaccionar a estado")
+					err := wa.ReactStatus(r.ID, e.Emoji)
+					ui(func() {
+						switch {
+						case err != nil:
+							sayVoice("No he podido reaccionar. " + err.Error())
+						case e.Emoji == "":
+							sayVoice("Reacción quitada")
+						default:
+							sayVoice("Reacción enviada: " + e.Name)
+						}
+					})
+				}()
+			}
+			sayVoice("Reaccionar al estado de " + r.Name + ". Flechas para elegir, Intro para enviar, Escape cancela")
+			_, _ = Dialog{
+				AssignTo: &rdlg, CancelButton: &rcancel, Title: "Reaccionar al estado de " + r.Name, MinSize: Size{Width: 360, Height: 360},
+				Layout: VBox{},
+				Children: []Widget{
+					ListBox{AssignTo: &rlb, Model: items, Accessibility: Accessibility{Name: "Reacciones"}, OnItemActivated: pick},
+					PushButton{AssignTo: &rcancel, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { rdlg.Cancel() }},
+				},
+			}.Run(dlg)
+			lb.SetFocus()
+		}
+		replyStatus := func() {
+			i := lb.CurrentIndex()
+			if i < 0 || i >= len(rows) {
+				sayVoice("Elige un estado en la lista")
+				return
+			}
+			r := rows[i]
+			if r.Mine {
+				sayVoice("No puedes responder a tu propio estado")
+				return
+			}
+			var rdlg *walk.Dialog
+			var te *walk.TextEdit
+			var okBtn, cancelBtn *walk.PushButton
+			_, _ = Dialog{
+				AssignTo: &rdlg, DefaultButton: &okBtn, CancelButton: &cancelBtn, Title: "Responder al estado de " + r.Name, MinSize: Size{Width: 440, Height: 300},
+				Layout: VBox{},
+				Children: []Widget{
+					TextEdit{AssignTo: &te, Accessibility: Accessibility{Name: "Respuesta al estado de " + r.Name}},
+					PushButton{AssignTo: &okBtn, Text: "Enviar respuesta", Accessibility: Accessibility{Name: "Enviar respuesta"}, OnClicked: func() {
+						t := strings.TrimSpace(te.Text())
+						if t == "" {
+							sayVoice("Escribe primero la respuesta")
+							return
+						}
+						rdlg.Accept()
+						if err := wa.ReplyStatus(r.ID, t); err != nil {
+							sayVoice("No he podido enviar la respuesta. " + err.Error())
+							return
+						}
+						sayVoice("Respuesta enviada al estado de " + r.Name)
+					}},
+					PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { rdlg.Cancel() }},
+				},
+			}.Run(dlg)
+			lb.SetFocus()
+		}
 		nNew := 0
 		for _, r := range rows {
 			if !r.Seen {
@@ -1779,13 +1871,15 @@ func main() {
 		if len(rows) == 0 {
 			sayVoice("No hay estados en las últimas 24 horas")
 		} else {
-			sayVoice(fmt.Sprintf("%d estados, %d nuevos. Intro abre el estado", len(rows), nNew))
+			sayVoice(fmt.Sprintf("%d estados, %d nuevos. Intro abre el estado; con el tabulador llegas a Reaccionar y Responder", len(rows), nNew))
 		}
 		_, _ = Dialog{
 			AssignTo: &dlg, CancelButton: &closeBtn, Title: "Estados", MinSize: Size{Width: 520, Height: 360},
 			Layout: VBox{},
 			Children: []Widget{
 				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Estados"}, OnItemActivated: open},
+				PushButton{Text: "Reaccionar", Accessibility: Accessibility{Name: "Reaccionar al estado seleccionado"}, OnClicked: func() { reactStatus() }},
+				PushButton{Text: "Responder", Accessibility: Accessibility{Name: "Responder al estado seleccionado"}, OnClicked: func() { replyStatus() }},
 				PushButton{AssignTo: &pubBtn, Text: "Publicar estado", Accessibility: Accessibility{Name: "Publicar estado"}, OnClicked: func() { statusOwner = dlg; publishStatusDlg(); refresh(lb.CurrentIndex()); lb.SetFocus() }},
 				PushButton{Text: "Mis estados", Accessibility: Accessibility{Name: "Mis estados. Ver quién los ha visto y borrarlos"}, OnClicked: func() { statusOwner = dlg; myStatuses(); refresh(lb.CurrentIndex()); lb.SetFocus() }},
 				PushButton{AssignTo: &closeBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
