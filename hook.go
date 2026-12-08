@@ -45,6 +45,7 @@ func installEscapeHook(h func() bool) {
 }
 
 var pGetGUIThreadInfo = user32.NewProc("GetGUIThreadInfo")
+var pGetKeyState = user32.NewProc("GetKeyState")
 
 type guiThreadInfo struct {
 	cbSize                                            uint32
@@ -70,6 +71,25 @@ func muteEnter(hwnd win.HWND) {
 	cb := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
 		if msg == win.WM_CHAR && (wp == 0x0D || wp == 0x0A) {
 			return 0
+		}
+		return win.CallWindowProc(old, win.HWND(h), uint32(msg), wp, lp)
+	})
+	old = win.SetWindowLongPtr(hwnd, win.GWL_WNDPROC, cb)
+}
+
+// muteCtrlChar stops a list box's built-in "jump to the item starting with this letter" from
+// firing when the letter arrives with Ctrl or Alt held (our own shortcuts, e.g. Ctrl+Mayús+F).
+// Letters on their own (with or without Shift) keep jumping; NVDA and app hotkeys use KeyDown,
+// which still reaches the app untouched.
+func muteCtrlChar(hwnd win.HWND) {
+	var old uintptr
+	cb := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
+		if msg == win.WM_CHAR {
+			ctrl, _, _ := pGetKeyState.Call(0x11) // VK_CONTROL
+			alt, _, _ := pGetKeyState.Call(0x12)   // VK_MENU
+			if ctrl&0x8000 != 0 || alt&0x8000 != 0 {
+				return 0
+			}
 		}
 		return win.CallWindowProc(old, win.HWND(h), uint32(msg), wp, lp)
 	})

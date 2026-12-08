@@ -18,7 +18,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.79"
+const appVersion = "0.80"
 
 type viewKind int
 
@@ -3510,6 +3510,8 @@ func main() {
 		time.AfterFunc(250*time.Millisecond, func() { speak(txt) })
 	})
 	muteSpace(chatLB.Handle())
+	muteCtrlChar(chatLB.Handle())
+	muteCtrlChar(msgLB.Handle())
 	muteEnter(input.Handle())
 	hookPaste(input.Handle(), pasteFn)
 	muteEnter(phoneEdit.Handle())
