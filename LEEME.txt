@@ -1,0 +1,42 @@
+NOVEDADES 0.77: si WhatsApp entrega el mismo mensaje varias veces (a veces reintenta la entrega), ahora solo se anuncia y se cuenta como no leído la primera. El diagnóstico (F8) muestra cuántas de esas repeticiones han llegado, por si sigue pasando.
+
+NOVEDADES 0.76: dos cosas nuevas.
+1) Cargar mensajes anteriores: en la lista de mensajes, menú contextual (tecla Aplicaciones o Mayús+F10), "Cargar mensajes anteriores". Pide al móvil 50 mensajes más antiguos de ese chat y los añade solos; NVDA dice cuántos llegaron. El móvil tiene que estar conectado a internet. Solo amplía chats que ya tienes: no trae chats nuevos.
+2) Mensajes de difusión y mensajes que no se pueden descifrar: si llega un mensaje que no se puede descifrar, NVDA dice "No se ha podido descifrar un mensaje de X". F8 (diagnóstico) cuenta cuántos hay y cuándo fue el último, y cuántos mensajes de listas de difusión han llegado. Los de difusión que lleguen con el chat de la lista se guardan en el chat de quien los envía. Sirve para saber si lo de la carnicería llega o no al ordenador.
+
+NOVEDADES 0.75: enlaces abribles. En un mensaje con enlace (http, https o www), Intro lo abre en el navegador y NVDA dice el dominio. Si el mensaje tiene varios enlaces, sale una lista para elegir (Intro abre, Escape cancela). En el menú contextual del mensaje (tecla Aplicaciones o Mayús+F10) hay "Abrir enlace" y "Copiar enlace". En mensajes con archivo o audio, Intro sigue abriendo el archivo y el enlace se abre desde el menú.\n\nNOVEDADES 0.74: los mensajes y chats que WhatsApp etiqueta como "Instinct" se muestran como "Aroa" (en la lista de chats, en los mensajes, en los avisos y en las reacciones). Solo cambia lo que ves; en WhatsApp sigue llamándose igual.
+
+NOVEDADES 0.73: arreglado un fallo de arranque de la 0.72 (se enganchaba el pegado antes de existir el cuadro de mensaje).
+
+NOVEDADES 0.72: pegar con Ctrl+V. En el cuadro de escribir mensaje, Ctrl+V con una imagen en el portapapeles (por ejemplo una captura con Windows+Mayús+S o Impr Pant) la prepara como adjunto: NVDA dice "Imagen pegada, tamaño. Sin subtítulo... Intro envía, Escape cancela". Si ya hay texto escrito, ese texto va de subtítulo. Si copiaste un archivo en el Explorador, Ctrl+V lo prepara igual (uno cada vez). Si el portapapeles tiene texto, se pega como siempre. No funciona mientras grabas una nota de voz. Las capturas se guardan en la carpeta temporal y se borran a las 24 horas.
+
+WhatsApp accesible 0.10 - ahora CONECTA con WhatsApp de verdad
+
+Un solo .exe, no instala nada. Usa whatsmeow (cliente no oficial de WhatsApp, como WhatsApp Web). Riesgo de bloqueo de cuenta: bajo con uso personal, pero no cero.
+Tus datos se guardan solo en tu PC: %APPDATA%\WhatsAppAccesible (sesión y mensajes). No se sube nada a ningún sitio. El número de teléfono solo se escribe para pedir el código; no se guarda.
+
+PRIMERA VEZ (vincular):
+1. Abre el exe. Sale "Vincular WhatsApp". Escribe tu número con prefijo de país, sin el signo más ni espacios (por ejemplo 34 y tu número) y pulsa Intro.
+2. NVDA te lee el código de 8 caracteres (también está en un cuadro de texto). F6 lo repite.
+3. En el móvil: WhatsApp > Dispositivos vinculados > Vincular un dispositivo > Vincular con número de teléfono > escribe el código.
+4. Dice "Vinculado. Conectando" y luego "Conectado". Los chats antiguos tardan unos minutos en llegar; los mensajes nuevos salen al momento.
+El código caduca en unos 2 minutos. Si falla, escribe el número otra vez y Intro. Si no sale el cuadro del número, es que ya estás vinculado.
+
+USO:
+- Lista de chats (los de siempre arriba, con "N sin leer"). Intro abre el chat: mensajes, y el cuadro "Escribir mensaje a <Contacto>". Escape cierra el chat.
+- Intro en el cuadro envía. Cada mensaje enviado muestra su estado al final: "Tú, 18:05: hola, entregado" (enviando, enviado, entregado, leído). Se actualiza solo.
+- Llega un mensaje: con el chat abierto NVDA lo lee solo ("Nombre: texto", y en grupos "Persona: texto"); si no, "Mensaje nuevo de Nombre".
+- F2: leer lo que envío (activado por defecto).
+- F4: sonidos de enviado y recibido (activado por defecto).
+- F5: avisar por voz cuando un mensaje se entrega o se lee (desactivado por defecto).
+- F6: repetir el código de vinculación.
+- F8: diagnóstico por voz (cuántos chats y mensajes hay guardados y cuántos eventos han llegado). Útil si algo no se ve.
+Todas dicen su estado por voz. Se recuerdan al cerrar.
+
+NOVEDADES 0.10: menú contextual en la lista de mensajes. Con un mensaje seleccionado, pulsa la tecla Aplicaciones (o Mayús+F10, o clic derecho): sale un menú con "Copiar mensaje" (toda la línea), "Copiar solo el texto", "Responder" (cita ese mensaje; en chats individuales; el foco pasa al cuadro de escribir y NVDA dice a qué respondes) y "Quitar de esta lista" (solo se quita en este programa, tras confirmar; no se borra en tu móvil ni para la otra persona). Escape cierra el menú sin cerrar el chat. Borrar el mensaje de verdad en tu móvil no es posible desde un dispositivo vinculado con esta librería; "eliminar para todos" lo podemos añadir si lo quieres.
+
+NOVEDADES 0.9: se actualiza solo. Al abrirlo y cada 4 horas comprueba si hay versión nueva en el servidor de Vicente (https://conecta.vicentellopis.es/wa-update/), verifica la firma digital y el hash, y si la hay dice "Actualizando a la versión X, se reinicia ahora" y al volver "Actualizado a la versión X". Nunca actualiza con un chat abierto: espera a que vuelvas a la lista de chats. Solo se puede abrir una copia a la vez. Esta versión la instalas a mano; desde la siguiente ya se actualiza sola.
+
+NOVEDADES 0.8: arreglado que no se listaban los mensajes de ningún chat (error mío en la consulta, que además impedía leer). Los chats con dos identidades (número y LID) se unen en uno solo, también los que ya estaban duplicados. La lista ya no se queda lenta al sincronizar.
+
+LÍMITES de esta versión: solo texto (fotos, audios y documentos salen como [imagen], [nota de voz], etc.); no se puede empezar un chat nuevo con alguien con quien no hay conversación; no marca como leídos tus chats para los demás (no envía confirmación de lectura). Si NVDA no está en marcha, no habla.

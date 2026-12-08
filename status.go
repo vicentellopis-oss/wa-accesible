@@ -60,7 +60,7 @@ func (w *WA) handleStatus(e *events.Message) {
 	if !e.Info.IsFromMe {
 		name = w.contactName(sender)
 		if name == "" {
-			name = e.Info.PushName
+			name = aliasName(e.Info.PushName)
 		}
 		if name == "" {
 			name = "+" + sender.User

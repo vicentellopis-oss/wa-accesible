@@ -5,17 +5,10 @@ import (
 	"errors"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 
 	"go.mau.fi/whatsmeow/types"
-)
-
-var (
-	grpMu    sync.Mutex
-	grpCache []chatRow
-	grpAt    time.Time
 )
 
 func fold(s string) string {
@@ -72,9 +65,9 @@ func (w *WA) RefreshGroups() {
 				w.db.Exec(`UPDATE chats SET name=? WHERE jid=? AND name=''`, g.Name, g.JID.String())
 			}
 		}
-		grpMu.Lock()
-		grpCache, grpAt = out, time.Now()
-		grpMu.Unlock()
+		w.grpMu.Lock()
+		w.grpCache, w.grpAt = out, time.Now()
+		w.grpMu.Unlock()
 	}()
 }
 
@@ -103,12 +96,12 @@ func (w *WA) Search(q string) []chatRow {
 			add(c.JID, c.Name)
 		}
 	}
-	grpMu.Lock()
-	for _, g := range grpCache {
+	w.grpMu.Lock()
+	for _, g := range w.grpCache {
 		add(g.JID, g.Name)
 	}
-	stale := time.Since(grpAt) > 5*time.Minute
-	grpMu.Unlock()
+	stale := time.Since(w.grpAt) > 5*time.Minute
+	w.grpMu.Unlock()
 	if stale {
 		w.RefreshGroups()
 	}

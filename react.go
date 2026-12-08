@@ -58,7 +58,7 @@ func (w *WA) handleReaction(chat types.JID, e *events.Message, live bool) bool {
 				name = w.contactName(e.Info.Sender)
 			}
 			if name == "" {
-				name = e.Info.PushName
+				name = aliasName(e.Info.PushName)
 			}
 			if name == "" {
 				name = "Alguien"

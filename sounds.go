@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/binary"
 	"math"
 	"syscall"
@@ -9,10 +10,12 @@ import (
 )
 
 var (
-	winmm       = syscall.NewLazyDLL("winmm.dll")
-	pPlaySoundW = winmm.NewProc("PlaySoundW")
-	sentWAV     = makeWAV([]tone{{880, 70}})
-	recvWAV     = makeWAV([]tone{{660, 60}, {990, 80}})
+	winmm        = syscall.NewLazyDLL("winmm.dll")
+	pPlaySoundW  = winmm.NewProc("PlaySoundW")
+	sentWAV      = makeWAV([]tone{{880, 70}})
+	recStartWAV  = makeWAV([]tone{{1320, 35}})
+	voiceSentWAV = makeWAV([]tone{{1175, 45}, {784, 80}})
+	recvWAV      = makeWAV([]tone{{660, 60}, {990, 80}})
 )
 
 type tone struct {
@@ -59,4 +62,39 @@ func makeWAV(tones []tone) []byte {
 func play(w []byte) {
 	// SND_MEMORY|SND_ASYNC|SND_NODEFAULT; the buffers are package-level, so they stay alive.
 	pPlaySoundW.Call(uintptr(unsafe.Pointer(&w[0])), 0, 0x4|0x1|0x2|0x10) // SND_NOSTOP: a beep never cuts a voice note
+}
+
+// ---- call ring loops ----
+
+//go:embed assets/llamada-entrante.wav
+var ringInWAV []byte
+
+//go:embed assets/llamada-saliente.wav
+var ringOutWAV []byte
+
+var ringKind int // 0 silent, 1 incoming, 2 outgoing; only touched from ringSet's caller goroutine
+
+// ringSet starts, switches or stops the call loop. It never cuts a sound that is already
+// playing (a voice note): if Windows refuses to start, the next call tries again.
+func ringSet(want int) {
+	if want == ringKind {
+		return
+	}
+	if ringKind != 0 {
+		pPlaySoundW.Call(0, 0, 0)
+		ringKind = 0
+	}
+	var b []byte
+	switch want {
+	case 1:
+		b = ringInWAV
+	case 2:
+		b = ringOutWAV
+	default:
+		return
+	}
+	// SND_MEMORY|SND_ASYNC|SND_NODEFAULT|SND_LOOP|SND_NOSTOP
+	if r, _, _ := pPlaySoundW.Call(uintptr(unsafe.Pointer(&b[0])), 0, 0x4|0x1|0x2|0x8|0x10); r != 0 {
+		ringKind = want
+	}
 }

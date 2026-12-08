@@ -39,16 +39,42 @@ func (w *WA) initVoip() {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	if err != nil {
-		vs.initErr = err.Error()
+		if a := activeWA.Load(); a == nil || a == w {
+			vs.initErr = err.Error()
+		}
 		return
 	}
-	vs.calls = c
-	vs.initErr = ""
+	w.vcalls = c
+	if a := activeWA.Load(); a == nil || a == w {
+		vs.calls = c
+		vs.initErr = ""
+	}
 	c.OnIncomingOffer(w.cli, func(call *signaling.IncomingCall) {
+		// only the account on screen can answer calls; the others just announce them
+		if a := activeWA.Load(); a != nil && a != w {
+			return
+		}
 		vs.mu.Lock()
 		vs.incoming = call
 		vs.mu.Unlock()
 	})
+}
+
+// activeWA is the account shown on screen; calls and the call engine belong to it.
+var activeWA atomic.Pointer[WA]
+
+// Activate makes w the account that places and answers calls. It must not run during a call.
+func (w *WA) Activate() {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	activeWA.Store(w)
+	vs.calls = w.vcalls
+	vs.incoming = nil
+	if w.vcalls == nil {
+		vs.initErr = "no se pudo preparar para esta cuenta"
+	} else {
+		vs.initErr = ""
+	}
 }
 
 var callReport string

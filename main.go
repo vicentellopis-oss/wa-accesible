@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"go.mau.fi/whatsmeow/types"
 	"sync"
@@ -16,7 +18,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.62"
+const appVersion = "0.77"
 
 type viewKind int
 
@@ -99,7 +101,32 @@ func main() {
 	quitting, hidden := false, startHidden
 	hotkeyNames := []string{}
 	var ni *walk.NotifyIcon
-	wa := &WA{}
+	accts := loadAccounts()
+	var was []*WA
+	var wa *WA
+	for _, a := range accts.Accounts {
+		w := &WA{Dir: a.Dir, Name: a.Name, ID: a.ID}
+		was = append(was, w)
+		if a.ID == accts.Active {
+			wa = w
+		}
+	}
+	activeWA.Store(wa)
+	keepUnread.Store(cfg.ReadInvisible)
+	acctOf := func(w *WA) *Account {
+		for i := range accts.Accounts {
+			if accts.Accounts[i].ID == w.ID {
+				return &accts.Accounts[i]
+			}
+		}
+		return &accts.Accounts[0]
+	}
+	baseTitle := func() string {
+		if len(was) > 1 {
+			return "WhatsApp accesible " + appVersion + ", " + acctOf(wa).Name
+		}
+		return "WhatsApp accesible " + appVersion
+	}
 
 	var mw *walk.MainWindow
 	var chatLB, msgLB *walk.ListBox
@@ -108,7 +135,7 @@ func main() {
 	var callBtn *walk.PushButton
 	var reactBtn *walk.PushButton
 	var showReact func()
-	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn *walk.PushButton
+	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn *walk.PushButton
 	cm := &chatModel{}
 	mm := &msgModel{}
 	var clear *time.Timer
@@ -126,6 +153,13 @@ func main() {
 	var showStatuses func()
 	var showButtons func(msgRow)
 	var toggleReceipts func()
+	var showAccounts, markRead, toggleKeep func()
+	keepText := func() string {
+		if cfg.ReadInvisible {
+			return "Lectura invisible: activada"
+		}
+		return "Lectura invisible: desactivada"
+	}
 	rcptText := func() string {
 		if cfg.SendReceipts {
 			return "Confirmaciones de lectura: activadas"
@@ -210,6 +244,7 @@ func main() {
 		syncBtn.SetVisible(list)
 		statBtn.SetVisible(list)
 		rcptBtn.SetVisible(list)
+		keepBtn.SetVisible(list)
 		updBtn.SetVisible(list && pendingUpdate != "")
 		msgsLbl.SetVisible(ch)
 		msgLB.SetVisible(ch)
@@ -381,19 +416,15 @@ func main() {
 	startRec := func() {
 		stopAudio()
 		recState = 1
-		sayVoice("Grabando. Habla. Ctrl R o Intro para parar, Escape para cancelar")
-		time.AfterFunc(1700*time.Millisecond, func() {
-			ui(func() {
-				if recState != 1 {
-					return
-				}
-				if err := recStart(); err != nil {
-					recState = 0
-					sayVoice("No he podido usar el micrófono. " + err.Error())
-					say(err.Error())
-				}
-			})
-		})
+		// Record at once: no spoken prompt (NVDA speech would be recorded and was the 1.7 s wait).
+		if err := recStart(); err != nil {
+			recState = 0
+			sayVoice("No he podido usar el micrófono. " + err.Error())
+			say(err.Error())
+			return
+		}
+		play(recStartWAV)
+		say("Grabando. Ctrl R o Intro para parar, Escape para cancelar")
 	}
 	stopRec := func() {
 		w, err := recStop()
@@ -444,7 +475,10 @@ func main() {
 			}
 			wa.SendVoice(curChat, recOgg, recSecs)
 			discardRec()
-			sayVoice("Nota de voz enviada")
+			if cfg.Sounds {
+				play(voiceSentWAV)
+			}
+			say("Nota de voz enviada")
 			return true
 		}
 		return false
@@ -474,6 +508,45 @@ func main() {
 		}
 		sayVoice(filepath.Base(attPath) + ", " + sizeStr(uint64(st.Size())) + ". " + extra + " Intro envía, Escape cancela")
 		input.SetFocus()
+	}
+	// pasteAttach: Ctrl+V with an image or file on the clipboard attaches it (text pastes as usual).
+	pasteFn := func(kind string, paths []string) bool {
+		if view != vChat {
+			return false
+		}
+		if recState == 1 || recState == 2 {
+			sayVoice("Termina o descarta la nota de voz antes de pegar")
+			return true
+		}
+		if len(paths) == 0 {
+			if kind == "img" {
+				sayVoice("No he podido leer la imagen del portapapeles")
+				return true
+			}
+			return false
+		}
+		if len(paths) > 1 {
+			sayVoice("Hay varios archivos copiados. Solo se puede enviar uno cada vez: pego el primero")
+		}
+		pth := paths[0]
+		st, err := os.Stat(pth)
+		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > 100<<20 {
+			sayVoice("Eso no se puede enviar: es una carpeta, está vacío o pesa más de 100 megas")
+			return true
+		}
+		attPath = pth
+		recState = 3
+		cap := strings.TrimSpace(input.Text())
+		extra := "Sin subtítulo. Si quieres uno, escríbelo en el cuadro de mensaje."
+		if cap != "" {
+			extra = "Subtítulo: " + cap + "."
+		}
+		what := filepath.Base(pth)
+		if kind == "img" {
+			what = "Imagen pegada"
+		}
+		sayVoice(what + ", " + sizeStr(uint64(st.Size())) + ". " + extra + " Intro envía, Escape cancela")
+		return true
 	}
 	attachMenu = func() {
 		if view != vChat {
@@ -519,6 +592,52 @@ func main() {
 			input.SetFocus()
 		}
 	}
+	// enlaces: "Abrir enlace" y "Copiar enlace". Si hay varios, se elige en una lista.
+	linkAct := func(text string, copyIt bool) {
+		urls := findLinks(text)
+		if len(urls) == 0 {
+			sayVoice("Este mensaje no tiene enlaces")
+			return
+		}
+		do := func(u string) {
+			if copyIt {
+				if err := walk.Clipboard().SetText(u); err != nil {
+					sayVoice("No he podido copiar el enlace")
+					return
+				}
+				sayVoice("Enlace copiado")
+				return
+			}
+			sayVoice("Abriendo " + linkHost(u))
+			if err := openFile(u); err != nil {
+				sayVoice("No he podido abrir el enlace. " + err.Error())
+			}
+		}
+		if len(urls) == 1 {
+			do(urls[0])
+			return
+		}
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		choice := -1
+		title := "Abrir enlace"
+		if copyIt {
+			title = "Copiar enlace"
+		}
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: title, MinSize: Size{Width: 400, Height: 220},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: urls, Accessibility: Accessibility{Name: title}, CurrentIndex: 0,
+					OnItemActivated: func() { choice = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		if choice >= 0 && choice < len(urls) {
+			do(urls[choice])
+		}
+	}
 	playRow := func() {
 		i := msgLB.CurrentIndex()
 		if i < 0 || i >= len(curRows) || curRows[i].Sep {
@@ -530,6 +649,10 @@ func main() {
 			return
 		}
 		kind := wa.MediaKind(r.ID)
+		if kind == "" && len(findLinks(r.Text)) > 0 {
+			linkAct(r.Text, false)
+			return
+		}
 		if kind == "" {
 			if strings.HasPrefix(r.Text, "[nota de voz") || strings.HasPrefix(r.Text, "[audio") {
 				sayVoice("No se puede reproducir: este audio llegó antes de que la aplicación guardara los audios, y WhatsApp ya no permite descargarlo desde aquí. Los audios nuevos sí se reproducen")
@@ -660,6 +783,8 @@ func main() {
 		}()
 	}
 	var openChatRow func(c chatRow)
+	lastPres := ""
+	var applyPresFn func(bool)
 	openChat := func() {
 		i := chatLB.CurrentIndex()
 		if i < 0 || i >= len(cm.rows) {
@@ -680,6 +805,18 @@ func main() {
 		msgsLbl.SetText("Mensajes de " + c.Name)
 		msgsLbl.Accessibility().SetName("Mensajes de " + c.Name)
 		mw.SetTitle("Chat con " + c.Name)
+		lastPres = ""
+		wa.WatchPresence(curChat)
+		if applyPresFn != nil {
+			applyPresFn(true)
+			time.AfterFunc(3*time.Second, func() {
+				ui(func() {
+					if curChat == c.JID {
+						applyPresFn(true)
+					}
+				})
+			})
+		}
 		input.SetText("")
 		setView(vChat)
 		refreshMsgs(true)
@@ -849,6 +986,7 @@ func main() {
 	var callDlg *walk.Dialog
 	onCallSay = func(s string) { ui(func() { sayVoice(s) }) }
 	var showCallWindow func(string)
+	var callPlacing, callPlaceDone atomic.Bool
 	var placeCall func()
 	closeCallWindow := func() {
 		if callDlg != nil {
@@ -1024,6 +1162,8 @@ func main() {
 			return
 		}
 		chat, name := curChat, curName
+		callPlaceDone.Store(false)
+		callPlacing.Store(true)
 		sayVoice("Llamando a " + name)
 		go func() {
 			defer func() {
@@ -1032,11 +1172,16 @@ func main() {
 				}
 			}()
 			err := wa.PlaceCall(chat, name, func(n string) {
+				callPlacing.Store(false)
 				ui(func() {
 					closeCallWindow()
 					sayVoice("Llamada con " + n + " terminada")
 				})
 			})
+			callPlaceDone.Store(true)
+			if err != nil {
+				callPlacing.Store(false)
+			}
 			ui(func() {
 				if err != nil {
 					sayVoice("No he podido llamar. " + err.Error())
@@ -1807,7 +1952,7 @@ func main() {
 		wa.SetOpen("")
 		mm.lines = nil
 		mm.PublishItemsReset()
-		mw.SetTitle("WhatsApp accesible " + appVersion)
+		mw.SetTitle(baseTitle())
 		setView(vList)
 		refreshChats()
 		chatLB.SetFocus()
@@ -2267,6 +2412,18 @@ func main() {
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && view == vChat && showReact != nil {
 				showReact()
 			}
+		case walk.KeyT:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && showAccounts != nil {
+				showAccounts()
+			}
+		case walk.KeyW:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && markRead != nil {
+				markRead()
+			}
+		case walk.KeyZ:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && toggleKeep != nil {
+				toggleKeep()
+			}
 		case walk.KeyB:
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 && toggleReceipts != nil {
 				toggleReceipts()
@@ -2368,9 +2525,30 @@ func main() {
 			cfg.save()
 			sayVoice([]string{"Avisos de mensajes: solo la cantidad", "Avisos de mensajes: cantidad y de quién", "Avisos de mensajes: cantidad, de quién y parte del mensaje"}[cfg.notifyMode()])
 		case walk.KeyF9:
-			toggle(&cfg.OnlineBG, "Aparecer en línea en segundo plano")
+			a := acctOf(wa)
+			switch {
+			case a.Stealth: // sigilo -> ventana
+				a.Stealth, a.Always = false, false
+			case a.Always: // siempre -> sigilo
+				a.Stealth, a.Always = true, false
+			default: // ventana -> siempre
+				a.Always = true
+			}
+			accts.save()
 			if updatePresence != nil {
 				updatePresence()
+			}
+			who := ""
+			if len(was) > 1 {
+				who = " en " + a.Name
+			}
+			switch {
+			case a.Stealth:
+				sayVoice("Modo sigilo" + who + ": no apareces en línea")
+			case a.Always:
+				sayVoice("En línea siempre" + who + ", también en segundo plano")
+			default:
+				sayVoice("En línea solo con la ventana abierta" + who)
 			}
 		case walk.KeyF3:
 			toggle(&cfg.Typing, "Aviso de está escribiendo")
@@ -2568,7 +2746,7 @@ func main() {
 			}
 		})
 	}
-	var typingOn bool
+	var typingOn, typingAudio bool
 	var typingTimer *time.Timer
 	wa.OnSynced = func() {
 		ui(func() {
@@ -2577,11 +2755,35 @@ func main() {
 		})
 	}
 	var callTimer *time.Timer
+	// call ring loops: incoming while it rings, outgoing until they answer or the call ends
+	go func() {
+		defer recovered("sonido de llamada")
+		t := time.NewTicker(400 * time.Millisecond)
+		for range t.C {
+			want := 0
+			if cfg.Sounds {
+				if wa.Ringing() {
+					want = 1
+				} else if callPlacing.Load() {
+					switch {
+					case !callPlaceDone.Load():
+						want = 2
+					case wa.InCall():
+						if _, act := wa.CallPhaseText(""); !act {
+							want = 2
+						} else {
+							callPlacing.Store(false)
+						}
+					default:
+						callPlacing.Store(false)
+					}
+				}
+			}
+			ringSet(want)
+		}
+	}()
 	wa.OnCall = func(name, kind string) {
 		ui(func() {
-			if cfg.Sounds {
-				play(recvWAV)
-			}
 			msg := kind + " de " + name + ". Ctrl+Mayús+C para contestar, Ctrl+Mayús+R para rechazarla"
 			speak(msg)
 			say(msg)
@@ -2636,10 +2838,11 @@ func main() {
 				typingTimer.Stop()
 			}
 			typingTimer = time.AfterFunc(12*time.Second, func() { ui(func() { typingOn = false }) })
-			if typingOn {
+			// Announce again when it switches between writing and recording.
+			if typingOn && typingAudio == audio {
 				return
 			}
-			typingOn = true
+			typingOn, typingAudio = true, audio
 			if audio {
 				say(name + " está grabando audio")
 				speak(name + " está grabando audio")
@@ -2649,17 +2852,437 @@ func main() {
 			}
 		})
 	}
+	// applyPres writes the contact's presence in the fixed label above the messages (what NVDA reads when
+	// you move to it) and in the window title; it announces it when it changes.
+	applyPres := func(announce bool) {
+		if view != vChat || curChat == "" || !strings.HasSuffix(curChat, "@s.whatsapp.net") {
+			return
+		}
+		txt := wa.PresenceText(curChat)
+		head := "Mensajes de " + curName
+		if txt != "" {
+			head += ", " + txt
+		}
+		msgsLbl.SetText(head)
+		msgsLbl.Accessibility().SetName(head)
+		mw.SetTitle("Chat con " + curName + func() string {
+			if txt == "" {
+				return ""
+			}
+			return ", " + txt
+		}())
+		if announce && txt != "" && txt != lastPres {
+			lastPres = txt
+			say(curName + ", " + txt)
+			speak(curName + ", " + txt)
+		}
+	}
+	applyPresFn = applyPres
+	wa.OnPresence = func(chat string) {
+		ui(func() {
+			if chat != wa.canon(mustJID(curChat)).String() {
+				return
+			}
+			applyPres(true)
+		})
+	}
+	go func() {
+		for range time.Tick(40 * time.Second) {
+			ui(func() {
+				if view == vChat && strings.HasSuffix(curChat, "@s.whatsapp.net") {
+					wa.WatchPresence(curChat)
+					applyPres(false)
+				}
+			})
+		}
+	}()
 	wa.OnStatus = func(chat, chatName string, st int) {
 		ui(func() {
-			if cfg.StatusVoice && (st == stDeliv || st == stRead) {
+			if cfg.StatusVoice && (st == stDeliv || st == stRead || st == stPlayed) {
 				speak(chatName + ", " + statusWord(st))
 			}
 		})
 	}
 
+	// ---- several accounts at once: every account stays connected, the screen shows one ----
+	oState, oError, oChats, oMsgs := wa.OnState, wa.OnError, wa.OnChats, wa.OnMsgs
+	oReaction, oStatusView, oIncoming, oSynced := wa.OnReaction, wa.OnStatusView, wa.OnIncoming, wa.OnSynced
+	oCall, oCallEnd, oTyping, oStatus := wa.OnCall, wa.OnCallEnd, wa.OnTyping, wa.OnStatus
+	oPresence := wa.OnPresence
+	acctName := func(w *WA) string { return acctOf(w).Name }
+	wire := func(w *WA) {
+		act := func() bool { return activeWA.Load() == w }
+		w.OnState = func(s string) {
+			w.State = s
+			if act() {
+				oState(s)
+				return
+			}
+			ui(func() {
+				switch {
+				case s == "needpair":
+					speak("La cuenta " + acctName(w) + " necesita vincularse. Control Mayúsculas T para cambiar a ella")
+				case s == "loggedout":
+					speak("En la cuenta " + acctName(w) + " se cerró la sesión desde el teléfono")
+				}
+			})
+		}
+		w.OnError = func(m string) {
+			if act() {
+				oError(m)
+			} else {
+				ui(func() { sayVoice("Cuenta " + acctName(w) + ": " + m) })
+			}
+		}
+		w.OnChats = func() {
+			if act() {
+				oChats()
+			}
+		}
+		w.OnMsgs = func(chat string) {
+			if act() {
+				oMsgs(chat)
+			}
+		}
+		w.OnReaction = func(chat, chatName, who, emoji, text string) {
+			if act() {
+				oReaction(chat, chatName, who, emoji, text)
+			}
+		}
+		w.OnStatusView = func(name string) {
+			if act() {
+				oStatusView(name)
+			}
+		}
+		w.OnSynced = func() {
+			if act() {
+				oSynced()
+			}
+		}
+		w.OnTyping = func(chat, name string, composing, audio bool) {
+			if act() {
+				oTyping(chat, name, composing, audio)
+			}
+		}
+		w.OnPresence = func(chat string) {
+			if act() {
+				oPresence(chat)
+			}
+		}
+		w.OnStatus = func(chat, chatName string, st int) {
+			if act() {
+				oStatus(chat, chatName, st)
+			}
+		}
+		w.OnCallEnd = func(name, how string) {
+			if act() {
+				oCallEnd(name, how)
+			}
+		}
+		w.OnCall = func(name, kind string) {
+			if act() {
+				oCall(name, kind)
+				return
+			}
+			ui(func() {
+				speak("Cuenta " + acctName(w) + ": " + kind + " de " + name + ". Cambia a esa cuenta con Control Mayúsculas T para contestar")
+			})
+		}
+		w.OnIncoming = func(chat, chatName, sender, text string) {
+			if act() {
+				oIncoming(chat, chatName, sender, text)
+				return
+			}
+			ui(func() {
+				if cfg.Sounds {
+					play(recvWAV)
+				}
+				who := chatName
+				if sender != "" && sender != chatName {
+					who = chatName + ", " + sender
+				}
+				mode := cfg.notifyMode()
+				msg := "Cuenta " + acctName(w) + ": mensaje nuevo"
+				if mode >= 1 {
+					msg += " de " + who
+				}
+				if mode >= 2 {
+					t := text
+					if r := []rune(t); len(r) > 120 {
+						t = string(r[:120]) + "..."
+					}
+					msg += ": " + t
+				}
+				speak(msg)
+				if hidden && cfg.Balloon && ni != nil {
+					body := "Abre WhatsApp accesible para leerlo"
+					if mode >= 1 {
+						body = "De " + who
+					}
+					ni.ShowInfo("Cuenta "+acctName(w)+": mensaje nuevo", body)
+				}
+			})
+		}
+	}
+	for _, w := range was {
+		wire(w)
+	}
+	acctState := func(w *WA) string {
+		switch {
+		case w.State == "online":
+			return "conectada"
+		case w.State == "needpair" || strings.HasPrefix(w.State, "code:"):
+			return "sin vincular"
+		case w.State == "loggedout":
+			return "sesión cerrada"
+		}
+		return "conectando"
+	}
+	switchTo := func(w *WA) {
+		if w == wa {
+			return
+		}
+		if wa.InCall() || callPlacing.Load() {
+			sayVoice("Termina la llamada antes de cambiar de cuenta")
+			return
+		}
+		if recState != 0 {
+			discardRec()
+		}
+		if view == vChat {
+			closeChat()
+		}
+		wa.SetOpen("")
+		wa = w
+		w.Activate()
+		accts.Active = w.ID
+		accts.save()
+		curChat, curName = "", ""
+		replyTo, chatMentions, pending = nil, nil, false
+		archivedView = false
+		lastCode = ""
+		bgReset()
+		mw.SetTitle(baseTitle())
+		st := w.State
+		if st == "needpair" || strings.HasPrefix(st, "code:") {
+			oState(st)
+			return
+		}
+		online = st == "online"
+		setView(vList)
+		refreshChats()
+		chatLB.SetFocus()
+		n := w.UnreadChats()
+		msg := "Cuenta " + w.Name + ", " + acctState(w)
+		if n == 1 {
+			msg += ", 1 chat sin leer"
+		} else if n > 1 {
+			msg += fmt.Sprintf(", %d chats sin leer", n)
+		}
+		if acctOf(w).Stealth {
+			msg += ", modo sigilo"
+		}
+		sayVoice(msg)
+	}
+	askText := func(title, name, def string) (string, bool) {
+		var dlg *walk.Dialog
+		var le *walk.LineEdit
+		var okBtn, cancelBtn *walk.PushButton
+		res, done := "", false
+		_, _ = Dialog{
+			AssignTo: &dlg, DefaultButton: &okBtn, CancelButton: &cancelBtn, Title: title, MinSize: Size{Width: 420, Height: 140},
+			Layout: VBox{},
+			Children: []Widget{
+				LineEdit{AssignTo: &le, Text: def, Accessibility: Accessibility{Name: name}},
+				PushButton{AssignTo: &okBtn, Text: "Aceptar", Accessibility: Accessibility{Name: "Aceptar"}, OnClicked: func() {
+					res = strings.TrimSpace(le.Text())
+					done = res != ""
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		return res, done
+	}
+	addAccount := func() {
+		if len(was) >= 5 {
+			sayVoice("Ya hay cinco cuentas, que es el máximo")
+			return
+		}
+		id := accts.nextID()
+		def := fmt.Sprintf("Cuenta %d", id)
+		name, ok := askText("Nueva cuenta", "Nombre de la cuenta nueva", def)
+		if !ok {
+			return
+		}
+		a := Account{ID: id, Name: name, Dir: accountDir(id)}
+		accts.Accounts = append(accts.Accounts, a)
+		accts.save()
+		w := &WA{Dir: a.Dir, Name: name, ID: id}
+		w.WantOnline.Store(accts.Accounts[len(accts.Accounts)-1].wantOnline(hidden))
+		was = append(was, w)
+		wire(w)
+		switchTo(w)
+		go func() {
+			if err := w.Start(); err != nil {
+				ui(func() { sayVoice("Error al iniciar la cuenta " + w.Name + ": " + err.Error()) })
+			}
+		}()
+	}
+	renameAccount := func(w *WA) {
+		name, ok := askText("Renombrar cuenta", "Nombre de la cuenta", acctOf(w).Name)
+		if !ok {
+			return
+		}
+		acctOf(w).Name = name
+		w.Name = name
+		accts.save()
+		mw.SetTitle(baseTitle())
+		sayVoice("Cuenta renombrada: " + name)
+	}
+	removeAccount := func(w *WA) {
+		if w.ID == 1 {
+			sayVoice("La cuenta original no se puede quitar, pero puedes renombrarla")
+			return
+		}
+		if w == wa {
+			sayVoice("Cambia primero a otra cuenta para poder quitar esta")
+			return
+		}
+		if walk.MsgBox(mw, "Quitar cuenta", "Se desvincula la cuenta "+w.Name+" de WhatsApp y se borran sus mensajes de este programa. ¿Quitarla?", walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
+			return
+		}
+		if w.cli != nil && w.cli.Store.ID != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			w.cli.Logout(ctx)
+			cancel()
+		}
+		w.Close()
+		for i, x := range was {
+			if x == w {
+				was = append(was[:i], was[i+1:]...)
+				break
+			}
+		}
+		for i, a := range accts.Accounts {
+			if a.ID == w.ID {
+				accts.Accounts = append(accts.Accounts[:i], accts.Accounts[i+1:]...)
+				break
+			}
+		}
+		accts.save()
+		time.AfterFunc(2*time.Second, func() { os.RemoveAll(w.Dir) })
+		mw.SetTitle(baseTitle())
+		sayVoice("Cuenta quitada")
+	}
+	showAccounts = func() {
+		if recState != 0 {
+			return
+		}
+		labels := func() []string {
+			var out []string
+			for _, w := range was {
+				l := w.Name + ", " + acctState(w)
+				if w == wa {
+					l += ", activa"
+				}
+				if n := w.UnreadChats(); n == 1 {
+					l += ", 1 chat sin leer"
+				} else if n > 1 {
+					l += fmt.Sprintf(", %d chats sin leer", n)
+				}
+				if acctOf(w).Stealth {
+					l += ", modo sigilo"
+				}
+				out = append(out, l)
+			}
+			return append(out, "Añadir cuenta")
+		}
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		action, idx := "", -1
+		pick := func(a string) {
+			if i := lb.CurrentIndex(); i >= 0 {
+				action, idx = a, i
+				dlg.Accept()
+			}
+		}
+		_, _ = Dialog{
+			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Cuentas de WhatsApp", MinSize: Size{Width: 460, Height: 300},
+			Layout: VBox{},
+			Children: []Widget{
+				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Cuentas. Intro: cambiar a la cuenta. F2: renombrar. Suprimir: quitar"},
+					OnItemActivated: func() { pick("cambiar") },
+					OnKeyDown: func(k walk.Key) {
+						switch k {
+						case walk.KeyF2:
+							pick("renombrar")
+						case walk.KeyDelete:
+							pick("quitar")
+						}
+					}},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		if action == "" {
+			return
+		}
+		if idx >= len(was) { // "Añadir cuenta"
+			if action == "cambiar" {
+				addAccount()
+			}
+			return
+		}
+		switch action {
+		case "cambiar":
+			if was[idx] == wa {
+				sayVoice("Ya estás en la cuenta " + wa.Name)
+			} else {
+				switchTo(was[idx])
+			}
+		case "renombrar":
+			renameAccount(was[idx])
+		case "quitar":
+			removeAccount(was[idx])
+		}
+	}
+	toggleKeep = func() {
+		cfg.ReadInvisible = !cfg.ReadInvisible
+		keepUnread.Store(cfg.ReadInvisible)
+		cfg.save()
+		if keepBtn != nil {
+			keepBtn.SetText(keepText())
+			keepBtn.Accessibility().SetName(keepText())
+		}
+		if cfg.ReadInvisible {
+			sayVoice("Lectura invisible activada. Al leer un chat no se marca como leído ni aquí ni en el móvil. Control Mayúsculas W lo marca como leído")
+		} else {
+			sayVoice("Lectura invisible desactivada. Los chats se marcan como leídos al abrirlos")
+		}
+	}
+	markRead = func() {
+		chat := ""
+		switch view {
+		case vChat:
+			chat = curChat
+		case vList:
+			if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+				chat = cm.rows[i].JID
+			}
+		}
+		if chat == "" {
+			return
+		}
+		wa.MarkReadNow(chat)
+		pending = false
+		refreshChats()
+		sayVoice("Chat marcado como leído")
+	}
+
 	err := MainWindow{
 		AssignTo: &mw,
-		Title:    "WhatsApp accesible " + appVersion,
+		Title:    baseTitle(),
 		MinSize:  Size{Width: 600, Height: 420},
 		Layout:   VBox{},
 		Children: []Widget{
@@ -2683,6 +3306,7 @@ func main() {
 			PushButton{AssignTo: &newBtn, Text: "Nuevo chat o buscar", Visible: false, Accessibility: Accessibility{Name: "Nuevo chat o buscar"}, OnClicked: func() { newChat() }},
 			PushButton{AssignTo: &arcBtn, Text: "Chats archivados", Visible: false, Accessibility: Accessibility{Name: "Chats archivados"}, OnClicked: func() { toggleArchivedView() }},
 			PushButton{AssignTo: &rcptBtn, Text: rcptText(), Visible: false, Accessibility: Accessibility{Name: rcptText()}, OnClicked: func() { toggleReceipts() }},
+			PushButton{AssignTo: &keepBtn, Text: keepText(), Visible: false, Accessibility: Accessibility{Name: keepText()}, OnClicked: func() { toggleKeep() }},
 			PushButton{AssignTo: &statBtn, Text: "Estados", Visible: false, Accessibility: Accessibility{Name: "Estados"}, OnClicked: func() { showStatuses() }},
 			PushButton{AssignTo: &syncBtn, Text: "Sincronizar chats", Visible: false, Accessibility: Accessibility{Name: "Sincronizar chats"}, OnClicked: func() { syncArch() }},
 			PushButton{AssignTo: &updBtn, Text: "Actualizar ahora", Visible: false, Accessibility: Accessibility{Name: "Actualizar ahora"}, OnClicked: func() { installNow() }},
@@ -2696,6 +3320,17 @@ func main() {
 				ContextMenuItems: []MenuItem{
 					Action{Text: "Copiar mensaje", OnTriggered: func() { actCopyMsg() }},
 					Action{Text: "Copiar solo el texto", OnTriggered: func() { actCopyText() }},
+					Action{Text: "Abrir enlace", OnTriggered: func() {
+						if r := selRow(); r != nil {
+							linkAct(r.Text, false)
+						}
+					}},
+					Action{Text: "Copiar enlace", OnTriggered: func() {
+						if r := selRow(); r != nil {
+							linkAct(r.Text, true)
+						}
+					}},
+					Action{Text: "Cargar mensajes anteriores", OnTriggered: func() { wa.LoadOlder(curChat) }},
 					Action{Text: "Responder", OnTriggered: func() { actReply() }},
 					Action{Text: "Reaccionar", OnTriggered: func() { showReact() }},
 					Action{Text: "Botones del mensaje", OnTriggered: func() {
@@ -2737,12 +3372,18 @@ func main() {
 			return
 		}
 		mw.SetFont(f)
-		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, pairBtn} {
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, pairBtn} {
 			w.SetFont(f)
 		}
 	}
-	updatePresence = func() { wa.SetPresence(!hidden || cfg.OnlineBG) }
-	wa.WantOnline.Store(!startHidden || cfg.OnlineBG)
+	updatePresence = func() {
+		for _, w := range was {
+			w.SetPresence(acctOf(w).wantOnline(hidden))
+		}
+	}
+	for _, w := range was {
+		w.WantOnline.Store(acctOf(w).wantOnline(startHidden))
+	}
 	applyFont()
 	showWin := func() {
 		win.ShowWindow(mw.Handle(), win.SW_SHOW)
@@ -2772,7 +3413,9 @@ func main() {
 		}
 		quitting = true
 		speak("Cerrando")
-		wa.Close()
+		for _, w := range was {
+			w.Close()
+		}
 		if ni != nil {
 			ni.Dispose()
 		}
@@ -2860,6 +3503,7 @@ func main() {
 	})
 	muteSpace(chatLB.Handle())
 	muteEnter(input.Handle())
+	hookPaste(input.Handle(), pasteFn)
 	muteEnter(phoneEdit.Handle())
 	input.KeyDown().Attach(func(k walk.Key) {
 		if k == walk.KeyReturn {
@@ -2956,12 +3600,20 @@ func main() {
 			})
 		}
 	}()
-	go func() {
-		if err := wa.Start(); err != nil {
-			ui(func() { sayVoice("Error al iniciar: " + err.Error()) })
-		}
-	}()
+	for _, w := range was {
+		w := w
+		go func() {
+			if err := w.Start(); err != nil {
+				ui(func() { sayVoice("Error al iniciar la cuenta " + w.Name + ": " + err.Error()) })
+			}
+		}()
+	}
 	_ = online
 	mw.Run()
 	os.Exit(0)
+}
+
+func mustJID(s string) types.JID {
+	j, _ := types.ParseJID(s)
+	return j
 }

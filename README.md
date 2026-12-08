@@ -30,17 +30,11 @@ Ver [PRIVACY.md](PRIVACY.md). En resumen: el programa solo habla con los servido
 
 ## Llamadas / Calls
 
-Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.62. / Voice, group and video calls, keyboard and NVDA first.
+Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.77. / Voice, group and video calls, keyboard and NVDA first.
 
 ## Code signing policy
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation (ya solicitada; binarios sin firmar hasta su aprobación).
-
-- Autores, revisores y aprobadores: Vicente Llopis, mantenedor único ([@vicentellopis-oss](https://github.com/vicentellopis-oss)). Los cambios de otras personas entran por pull request y los revisa el mantenedor.
-- Solo se firman binarios compilados por GitHub Actions desde este repositorio, y cada versión requiere aprobación manual.
-- Política de privacidad: [PRIVACY.md](PRIVACY.md). En resumen: this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
-Más detalle en [CODE_SIGNING.md](CODE_SIGNING.md).
+Pendiente de aprobación. Cuando se apruebe, aquí irá: "Free code signing provided by SignPath.io, certificate by SignPath Foundation", los roles del equipo (autores, revisores y aprobadores) y el enlace a la política de privacidad. Ver [CODE_SIGNING.md](CODE_SIGNING.md).
 
 ## Licencia y componentes
 

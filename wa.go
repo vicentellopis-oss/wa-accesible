@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	voip "github.com/w3nder/whatsmeow-voip"
 	"go.mau.fi/whatsmeow/appstate"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -29,6 +31,7 @@ const (
 	stSent    = 1
 	stDeliv   = 2
 	stRead    = 3
+	stPlayed  = 4
 	stFailed  = -1
 )
 
@@ -61,17 +64,20 @@ type WA struct {
 	db   *sql.DB
 	mu   sync.Mutex
 
-	openChat                  string
-	groupBusy                 map[string]bool
-	cMsg, cHist, cErr, cEmpty int
-	lastErr                   string
-	callMu                    sync.Mutex
-	call                      callInfo
-	cArchEv, cSync, cSyncErr  int
-	syncNames, syncErr        string
-	syncReport                string
-	syncBusy                  bool
-	qrSeen                    chan struct{}
+	openChat                   string
+	groupBusy                  map[string]bool
+	cMsg, cHist, cErr, cEmpty  int
+	lastErr                    string
+	callMu                     sync.Mutex
+	call                       callInfo
+	cArchEv, cSync, cSyncErr   int
+	syncNames, syncErr         string
+	cUndec, cBcast, cBcastChat int
+	lastUndec, lastBcast       string
+	loadingOld                 map[string]bool
+	syncReport                 string
+	syncBusy                   bool
+	qrSeen                     chan struct{}
 
 	OnState      func(state string) // needpair, connecting, online, paired, loggedout
 	OnChats      func()
@@ -83,11 +89,35 @@ type WA struct {
 	OnStatus     func(chat, chatName string, status int)
 	WantOnline   atomic.Bool
 	OnTyping     func(chat, name string, composing, audio bool)
+	OnPresence   func(chat string)
 	OnError      func(msg string)
 	OnCall       func(name, kind string)
 	OnCallEnd    func(name, how string)
 	OnSynced     func()
+
+	// one WA per linked account; Dir is its data folder, Name what the user calls it
+	Dir      string
+	Name     string
+	ID       int
+	State    string
+	vcalls   *voip.Client
+	grpMu    sync.Mutex
+	grpCache []chatRow
+	grpAt    time.Time
+	lastCR   atomic.Int64
+	perOnce  sync.Once
 }
+
+// dir is the folder with this account's databases (the original folder for the first account).
+func (w *WA) dir() string {
+	if w.Dir != "" {
+		return w.Dir
+	}
+	return dataDir()
+}
+
+// keepUnread is the "invisible reading" mode: opening or reading a chat does not mark it read.
+var keepUnread atomic.Bool
 
 type callInfo struct {
 	Creator types.JID
@@ -100,7 +130,7 @@ type callInfo struct {
 
 func (w *WA) Start() error {
 	w.ctx = context.Background()
-	dir := dataDir()
+	dir := w.dir()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "mensajes.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return err
@@ -169,6 +199,15 @@ func (w *WA) newClient(dev *store.Device) {
 	w.initVoip()
 }
 
+// UnreadChats counts the chats with unread messages in this account.
+func (w *WA) UnreadChats() int {
+	n := 0
+	if w.db != nil {
+		w.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE unread>0 AND EXISTS(SELECT 1 FROM msgs WHERE msgs.chat=chats.jid)`).Scan(&n)
+	}
+	return n
+}
+
 func (w *WA) Paired() bool { return w.cli != nil && w.cli.Store.ID != nil }
 
 func (w *WA) SetOpen(chat string) {
@@ -190,6 +229,14 @@ var sendReceipts atomic.Bool
 func init() { sendReceipts.Store(true) }
 
 func (w *WA) ClearUnread(chat string) {
+	if keepUnread.Load() {
+		return // invisible reading: only MarkReadNow marks a chat as read
+	}
+	w.MarkReadNow(chat)
+}
+
+// MarkReadNow marks the chat as read here and on the phone (and sends the blue ticks if the user allows it).
+func (w *WA) MarkReadNow(chat string) {
 	w.db.Exec(`UPDATE chats SET unread=0 WHERE jid=?`, chat)
 	w.MarkReadPhone(chat)
 }
@@ -401,6 +448,14 @@ func (w *WA) Diag() string {
 	if w.cSync == 0 {
 		as += ". El estado de archivado todavía no ha llegado del móvil"
 	}
+	as += fmt.Sprintf(". Mensajes sin descifrar: %d", w.cUndec)
+	if w.cUndec > 0 {
+		as += ", el último a las " + w.lastUndec
+	}
+	as += fmt.Sprintf(". Mensajes de difusión recibidos: %d", w.cBcast)
+	if w.cBcast > 0 {
+		as += ", el último a las " + w.lastBcast
+	}
 	if w.syncReport != "" {
 		as += ". Última sincronización forzada: " + w.syncReport
 	}
@@ -440,7 +495,19 @@ func (w *WA) nameCands(j types.JID) []types.JID {
 }
 
 // agendaName is the name from the user's address book only (never what people call themselves).
+// aliasName muestra "Aroa" donde WhatsApp dice "Instinct" (a Vicente le gusta más así).
+func aliasName(n string) string {
+	if strings.EqualFold(strings.TrimSpace(n), "Instinct") {
+		return "Aroa"
+	}
+	return n
+}
+
 func (w *WA) agendaName(j types.JID) string {
+	return aliasName(w.agendaName0(j))
+}
+
+func (w *WA) agendaName0(j types.JID) string {
 	if w.cli.Store.Contacts == nil {
 		return ""
 	}
@@ -457,6 +524,10 @@ func (w *WA) agendaName(j types.JID) string {
 }
 
 func (w *WA) contactName(j types.JID) string {
+	return aliasName(w.contactName0(j))
+}
+
+func (w *WA) contactName0(j types.JID) string {
 	if w.cli.Store.Contacts == nil {
 		return ""
 	}
@@ -471,18 +542,16 @@ func (w *WA) contactName(j types.JID) string {
 	return ""
 }
 
-var lastContactRefresh atomic.Int64
-
 // refreshContacts re-reads the address book from the phone (at most every 10 minutes) and renames chats.
 func (w *WA) refreshContacts(force bool) {
 	if w.cli == nil || w.db == nil || w.cli.Store.ID == nil {
 		return
 	}
 	now := time.Now().Unix()
-	if !force && now-lastContactRefresh.Load() < 600 {
+	if !force && now-w.lastCR.Load() < 600 {
 		return
 	}
-	lastContactRefresh.Store(now)
+	w.lastCR.Store(now)
 	go func() {
 		defer recovered("refrescar agenda")
 		for _, n := range []appstate.WAPatchName{appstate.WAPatchCriticalUnblockLow, appstate.WAPatchRegularHigh} {
@@ -507,6 +576,10 @@ func (w *WA) refreshContacts(force bool) {
 }
 
 func (w *WA) chatName(j types.JID) string {
+	return aliasName(w.chatName0(j))
+}
+
+func (w *WA) chatName0(j types.JID) string {
 	var name string
 	w.db.QueryRow(`SELECT name FROM chats WHERE jid=?`, j.String()).Scan(&name)
 	if name != "" {
@@ -602,7 +675,7 @@ func (w *WA) store(chat types.JID, id string, ts time.Time, fromMe bool, sender,
 		w.mu.Lock()
 		open := w.openChat
 		w.mu.Unlock()
-		if open != cs {
+		if open != cs || keepUnread.Load() {
 			w.db.Exec(`UPDATE chats SET unread=unread+1 WHERE jid=?`, cs)
 		} else {
 			time.AfterFunc(2500*time.Millisecond, func() { w.MarkReadPhone(cs) })
@@ -630,6 +703,20 @@ func (w *WA) handleMessage(e *events.Message, live bool) {
 		return
 	}
 	chat := w.canon(e.Info.Chat)
+	if e.Info.Multicast || chat.Server == types.BroadcastServer {
+		who := w.nameOf(e.Info.Sender)
+		w.mu.Lock()
+		w.cBcast++
+		w.lastBcast = time.Now().Format("15:04") + ", de " + who
+		w.mu.Unlock()
+		if chat.Server == types.BroadcastServer && !e.Info.IsFromMe && !e.Info.Sender.IsEmpty() {
+			// lista de difusión recibida con el chat de la lista: se guarda en el chat de quien la envía
+			chat = w.canon(e.Info.Sender.ToNonAD())
+			w.mu.Lock()
+			w.cBcastChat++
+			w.mu.Unlock()
+		}
+	}
 	if skipChat(chat) {
 		return
 	}
@@ -748,15 +835,50 @@ func (w *WA) handleHistory(e *events.HistorySync) {
 				switch wm.GetStatus() {
 				case 3:
 					st = stDeliv
-				case 4, 5:
+				case 4:
 					st = stRead
+				case 5:
+					st = stPlayed
 				}
 			}
 			w.store(jid, ev.Info.ID, ev.Info.Timestamp, ev.Info.IsFromMe, sender, text, st, false)
 		}
-		if u := conv.GetUnreadCount(); u > 0 {
+		if u := conv.GetUnreadCount(); u > 0 && e.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND {
 			w.db.Exec(`UPDATE chats SET unread=? WHERE jid=?`, int(u), cs)
 		}
+		if w.OnMsgs != nil {
+			w.OnMsgs(cs)
+		}
+	}
+	if w.OnChats != nil {
+		w.OnChats()
+	}
+}
+
+// handleSelfRead applies a read receipt sent by the user's own phone. If it covers the newest incoming
+// message the chat becomes read; otherwise the counter drops by the messages it covers.
+func (w *WA) handleSelfRead(e *events.Receipt) {
+	chat := w.canon(e.Chat)
+	cs := chat.String()
+	var newest int64
+	w.db.QueryRow(`SELECT COALESCE(MAX(ts),0) FROM msgs WHERE chat=? AND from_me=0`, cs).Scan(&newest)
+	n, covers := 0, false
+	for _, id := range e.MessageIDs {
+		var ts int64
+		if err := w.db.QueryRow(`SELECT ts FROM msgs WHERE id=? AND chat=? AND from_me=0`, id, cs).Scan(&ts); err == nil {
+			n++
+			if ts >= newest {
+				covers = true
+			}
+		}
+	}
+	if n == 0 {
+		return
+	}
+	if covers {
+		w.db.Exec(`UPDATE chats SET unread=0 WHERE jid=?`, cs)
+	} else {
+		w.db.Exec(`UPDATE chats SET unread=MAX(0,unread-?) WHERE jid=?`, n, cs)
 	}
 	if w.OnChats != nil {
 		w.OnChats()
@@ -768,12 +890,19 @@ func (w *WA) handleReceipt(e *events.Receipt) {
 		w.handleStatusView(e)
 		return
 	}
+	if e.IsFromMe && (e.Type == types.ReceiptTypeRead || e.Type == types.ReceiptTypeReadSelf) {
+		// Another device of the user (the phone) read messages: lower the unread counter here too.
+		w.handleSelfRead(e)
+		return
+	}
 	st := 0
 	switch e.Type {
 	case types.ReceiptTypeDelivered:
 		st = stDeliv
-	case types.ReceiptTypeRead, types.ReceiptTypePlayed:
+	case types.ReceiptTypeRead:
 		st = stRead
+	case types.ReceiptTypePlayed:
+		st = stPlayed
 	default:
 		return
 	}
@@ -908,8 +1037,22 @@ func (w *WA) handle(evt interface{}) {
 		w.handleCallEnd(e.CallID, "reject")
 	case *events.HistorySync:
 		w.handleHistory(e)
+	case *events.UndecryptableMessage:
+		who := w.nameOf(e.Info.Sender)
+		w.mu.Lock()
+		w.cUndec++
+		w.lastUndec = time.Now().Format("15:04") + ", de " + who
+		if e.IsUnavailable {
+			w.lastUndec += " (el remitente no envió el contenido a este dispositivo)"
+		}
+		w.mu.Unlock()
+		if w.OnError != nil && !e.Info.IsFromMe {
+			w.OnError("No se ha podido descifrar un mensaje de " + who)
+		}
 	case *events.Receipt:
 		w.handleReceipt(e)
+	case *events.Presence:
+		w.onPresence(e)
 	case *events.ChatPresence:
 		if w.OnTyping != nil {
 			chat := w.canon(e.Chat)
@@ -958,6 +1101,7 @@ func (w *WA) Chats() []chatRow {
 				out[i].Name = w.chatName(j)
 			}
 		}
+		out[i].Name = aliasName(out[i].Name)
 	}
 	return out
 }
@@ -981,6 +1125,9 @@ func (w *WA) Messages(chat string) []msgRow {
 	}
 	rows.Close()
 	w.fixSenders(chat, out)
+	for i := range out {
+		out[i].Sender = aliasName(out[i].Sender)
+	}
 	if rt := w.reactionsText(chat); len(rt) > 0 {
 		for i := range out {
 			out[i].Reacts = rt[out[i].ID]
@@ -1052,6 +1199,8 @@ func statusWord(s int) string {
 		return "entregado"
 	case stRead:
 		return "leído"
+	case stPlayed:
+		return "reproducido"
 	}
 	return "no enviado"
 }
@@ -1542,7 +1691,7 @@ func (w *WA) SyncArchived() string {
 	w.syncReport = rep
 	w.mu.Unlock()
 	if failN == 0 {
-		os.WriteFile(filepath.Join(dataDir(), "archivados.ok"), []byte("1"), 0o600)
+		os.WriteFile(filepath.Join(w.dir(), "archivados.ok"), []byte("1"), 0o600)
 	}
 	return rep
 }
@@ -1552,7 +1701,7 @@ func (w *WA) autoSyncArchived() {
 	time.Sleep(8 * time.Second)
 	w.applyChatSettings()
 	w.startPeriodic()
-	if _, err := os.Stat(filepath.Join(dataDir(), "archivados.ok")); err == nil {
+	if _, err := os.Stat(filepath.Join(w.dir(), "archivados.ok")); err == nil {
 		// already fully synced once: refresh quietly after each reconnect
 		w.quickSync()
 		return
@@ -1577,11 +1726,9 @@ func (w *WA) quickSync() {
 	w.fillNames()
 }
 
-var periodicOnce sync.Once
-
 // startPeriodic refreshes chat state every 10 minutes while the app runs.
 func (w *WA) startPeriodic() {
-	periodicOnce.Do(func() {
+	w.perOnce.Do(func() {
 		go func() {
 			t := time.NewTicker(10 * time.Minute)
 			defer t.Stop()
@@ -1595,4 +1742,90 @@ func (w *WA) startPeriodic() {
 			}
 		}()
 	})
+}
+
+// nameOf da un nombre legible para quien envía un mensaje (agenda, nombre público o número).
+func (w *WA) nameOf(j types.JID) string {
+	if j.IsEmpty() {
+		return "alguien"
+	}
+	if n := w.contactName(j); n != "" {
+		return n
+	}
+	return "+" + j.User
+}
+
+// LoadOlder pide al móvil mensajes anteriores del chat. Llegan como historial y se guardan solos.
+// Avisa por OnError (voz) del resultado. Necesita que el móvil esté conectado.
+func (w *WA) LoadOlder(chat string) {
+	if w.cli == nil || w.db == nil || !w.cli.IsConnected() {
+		if w.OnError != nil {
+			w.OnError("No hay conexión con WhatsApp")
+		}
+		return
+	}
+	w.mu.Lock()
+	if w.loadingOld == nil {
+		w.loadingOld = map[string]bool{}
+	}
+	if w.loadingOld[chat] {
+		w.mu.Unlock()
+		if w.OnError != nil {
+			w.OnError("Ya estoy pidiendo mensajes anteriores. Espera un momento")
+		}
+		return
+	}
+	w.loadingOld[chat] = true
+	w.mu.Unlock()
+	j, err := types.ParseJID(chat)
+	var id string
+	var ts int64
+	var fm int
+	if err != nil || w.db.QueryRow(`SELECT id, ts, from_me FROM msgs WHERE chat=? ORDER BY ts ASC, rowid ASC LIMIT 1`, chat).Scan(&id, &ts, &fm) != nil {
+		w.mu.Lock()
+		delete(w.loadingOld, chat)
+		w.mu.Unlock()
+		if w.OnError != nil {
+			w.OnError("Este chat no tiene mensajes guardados desde los que pedir los anteriores")
+		}
+		return
+	}
+	var before int
+	w.db.QueryRow(`SELECT COUNT(*) FROM msgs WHERE chat=?`, chat).Scan(&before)
+	info := &types.MessageInfo{MessageSource: types.MessageSource{Chat: j, IsFromMe: fm == 1}, ID: id, Timestamp: time.Unix(ts, 0)}
+	go func() {
+		defer func() {
+			w.mu.Lock()
+			delete(w.loadingOld, chat)
+			w.mu.Unlock()
+		}()
+		defer recovered("cargar anteriores")
+		ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
+		defer cancel()
+		if _, err := w.cli.SendPeerMessage(ctx, w.cli.BuildHistorySyncRequest(info, 50)); err != nil {
+			if w.OnError != nil {
+				w.OnError("No se pudo pedir el historial: " + err.Error())
+			}
+			return
+		}
+		if w.OnError != nil {
+			w.OnError("Pidiendo mensajes anteriores al móvil. El móvil tiene que estar conectado")
+		}
+		for i := 0; i < 20; i++ { // hasta 60 s esperando la respuesta
+			time.Sleep(3 * time.Second)
+			var now int
+			w.db.QueryRow(`SELECT COUNT(*) FROM msgs WHERE chat=?`, chat).Scan(&now)
+			if now > before {
+				time.Sleep(2 * time.Second)
+				w.db.QueryRow(`SELECT COUNT(*) FROM msgs WHERE chat=?`, chat).Scan(&now)
+				if w.OnError != nil {
+					w.OnError(fmt.Sprintf("Cargados %d mensajes anteriores", now-before))
+				}
+				return
+			}
+		}
+		if w.OnError != nil {
+			w.OnError("El móvil no ha enviado más mensajes anteriores. Puede que no haya más o que esté sin conexión")
+		}
+	}()
 }
