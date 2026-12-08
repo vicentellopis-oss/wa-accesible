@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.83"
+const appVersion = "0.84"
 
 type viewKind int
 
@@ -1721,6 +1721,32 @@ func main() {
 				lb.SetCurrentIndex(keep)
 			}
 		}
+		var reactStatus, replyStatus func()
+		openFull := func(r statusRow) {
+			intro := r.Name
+			if strings.TrimSpace(r.Text) != "" {
+				intro += ". " + r.Text
+			}
+			sayVoice(intro + ". Descargando")
+			go func() {
+				defer recovered("abrir estado")
+				data, mt, name, err := wa.MediaBytes(r.ID)
+				var path string
+				if err == nil {
+					path, err = saveReceived(data, mt, name, r.Kind, r.ID)
+				}
+				ui(func() {
+					if err != nil {
+						sayVoice("No he podido abrir el estado. " + err.Error())
+						return
+					}
+					sayVoice("Guardado en " + filepath.Dir(path) + ". Abriendo")
+					if oerr := openFile(path); oerr != nil {
+						sayVoice("Windows no ha podido abrirlo: " + oerr.Error())
+					}
+				})
+			}()
+		}
 		open := func() {
 			i := lb.CurrentIndex()
 			if i < 0 || i >= len(rows) {
@@ -1745,32 +1771,17 @@ func main() {
 				refresh(i)
 				return
 			}
-			intro := r.Name
-			if strings.TrimSpace(r.Text) != "" {
-				intro += ". " + r.Text
-			}
-			sayVoice(intro + ". Descargando")
-			go func() {
-				defer recovered("abrir estado")
-				data, mt, name, err := wa.MediaBytes(r.ID)
-				var path string
-				if err == nil {
-					path, err = saveReceived(data, mt, name, r.Kind, r.ID)
+			if r.Kind == "image" || r.Kind == "video" {
+				if th, err := wa.ThumbBytes(r.ID); err == nil && len(th) > 0 {
+					refresh(i)
+					showStatusThumb(dlg, r, th, sayVoice, func() { openFull(r) }, func() { reactStatus() }, func() { replyStatus() })
+					return
 				}
-				ui(func() {
-					if err != nil {
-						sayVoice("No he podido abrir el estado. " + err.Error())
-						return
-					}
-					sayVoice("Guardado en " + filepath.Dir(path) + ". Abriendo")
-					if oerr := openFile(path); oerr != nil {
-						sayVoice("Windows no ha podido abrirlo: " + oerr.Error())
-					}
-				})
-			}()
+			}
+			openFull(r)
 			refresh(i)
 		}
-		reactStatus := func() {
+		reactStatus = func() {
 			i := lb.CurrentIndex()
 			if i < 0 || i >= len(rows) {
 				sayVoice("Elige un estado en la lista")
@@ -1825,7 +1836,7 @@ func main() {
 			}.Run(dlg)
 			lb.SetFocus()
 		}
-		replyStatus := func() {
+		replyStatus = func() {
 			i := lb.CurrentIndex()
 			if i < 0 || i >= len(rows) {
 				sayVoice("Elige un estado en la lista")
