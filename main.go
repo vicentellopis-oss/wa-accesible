@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.84"
+const appVersion = "0.85"
 
 type viewKind int
 
@@ -3305,6 +3305,21 @@ func main() {
 		mw.SetTitle(baseTitle())
 		sayVoice("Cuenta quitada")
 	}
+	logoutAccount := func(w *WA) {
+		if w != wa {
+			sayVoice("Cambia primero a esa cuenta para cerrar su sesión")
+			return
+		}
+		if w.cli == nil || w.cli.Store.ID == nil {
+			sayVoice("Esa cuenta no está vinculada")
+			return
+		}
+		if walk.MsgBox(mw, "Cerrar sesión", "Se desvinculará este dispositivo de tu WhatsApp y se borrarán todos los mensajes guardados de la cuenta "+w.Name+" en este programa. En tu WhatsApp oficial la cuenta sigue; solo desaparece este dispositivo vinculado. Para volver a entrar tendrás que vincular otra vez con un código. ¿Cerrar sesión?", walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2) != walk.DlgCmdYes {
+			return
+		}
+		sayVoice("Cerrando la sesión")
+		go w.LogoutReset()
+	}
 	showAccounts = func() {
 		if recState != 0 {
 			return
@@ -3342,7 +3357,7 @@ func main() {
 			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Cuentas de WhatsApp", MinSize: Size{Width: 460, Height: 300},
 			Layout: VBox{},
 			Children: []Widget{
-				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Cuentas. Intro: cambiar a la cuenta. F2: renombrar. Suprimir: quitar"},
+				ListBox{AssignTo: &lb, Model: labels(), Accessibility: Accessibility{Name: "Cuentas. Intro: cambiar a la cuenta. F2: renombrar. Suprimir: quitar. F3: cerrar sesión"},
 					OnItemActivated: func() { pick("cambiar") },
 					OnKeyDown: func(k walk.Key) {
 						switch k {
@@ -3350,6 +3365,8 @@ func main() {
 							pick("renombrar")
 						case walk.KeyDelete:
 							pick("quitar")
+						case walk.KeyF3:
+							pick("salir")
 						}
 					}},
 				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
@@ -3375,6 +3392,8 @@ func main() {
 			renameAccount(was[idx])
 		case "quitar":
 			removeAccount(was[idx])
+		case "salir":
+			logoutAccount(was[idx])
 		}
 	}
 	toggleKeep = func() {

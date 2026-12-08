@@ -1119,6 +1119,42 @@ func (w *WA) resetAfterLogout() {
 	w.OnState("needpair")
 }
 
+// LogoutReset unlinks this device from the WhatsApp account, deletes every
+// saved chat, message, status and media row, and leaves it ready to pair
+// again. (0.85: cerrar sesión; Vicente eligió borrar los mensajes.)
+func (w *WA) LogoutReset() {
+	defer func() { recover() }()
+	if w.cli != nil && w.cli.Store.ID != nil {
+		ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
+		w.cli.Logout(ctx)
+		cancel()
+	}
+	w.wipeLocalData()
+	w.resetAfterLogout()
+}
+
+// wipeLocalData deletes every saved chat, message, status and media row.
+func (w *WA) wipeLocalData() {
+	defer func() { recover() }()
+	if w.db == nil {
+		return
+	}
+	for _, q := range []string{
+		`DELETE FROM msgs`,
+		`DELETE FROM chats`,
+		`DELETE FROM media`,
+		`DELETE FROM statuses`,
+		`DELETE FROM svw`,
+		`DELETE FROM ibtn`,
+		`DELETE FROM rcpt`,
+		`DELETE FROM react`,
+	} {
+		w.db.Exec(q)
+	}
+	w.db.Exec(`VACUUM`)
+	os.Remove(filepath.Join(w.dir(), "archivados.ok"))
+}
+
 func (w *WA) Chats() []chatRow {
 	if w.db == nil {
 		return nil
