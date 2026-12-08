@@ -18,7 +18,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.78"
+const appVersion = "0.79"
 
 type viewKind int
 
@@ -2520,8 +2520,10 @@ func main() {
 			}
 		case walk.KeyF11:
 			toggle(&cfg.Balloon, "Globo de aviso en segundo plano")
-		case walk.KeyF10:
-			toggle(&cfg.VerbalBG, "Verbalizar avisos en segundo plano")
+		case walk.KeyF:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
+				toggle(&cfg.VerbalBG, "Verbalizar avisos en segundo plano")
+			}
 		case walk.KeyF12:
 			cfg.NotifyV = (cfg.notifyMode()+1)%3 + 1
 			cfg.save()
