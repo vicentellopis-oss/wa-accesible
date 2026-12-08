@@ -1,3 +1,5 @@
+NOVEDADES 0.78: nuevo interruptor "Verbalizar avisos en segundo plano" (tecla F10). Activado (como viene por defecto), cuando llega un mensaje con la ventana en segundo plano NVDA lo lee en voz alta, como hasta ahora. Desactivado, solo suena el aviso y no se lee. Es independiente del nivel de avisos de F12 (cantidad, de quién, parte del mensaje).
+
 NOVEDADES 0.77: si WhatsApp entrega el mismo mensaje varias veces (a veces reintenta la entrega), ahora solo se anuncia y se cuenta como no leído la primera. El diagnóstico (F8) muestra cuántas de esas repeticiones han llegado, por si sigue pasando.
 
 NOVEDADES 0.76: dos cosas nuevas.

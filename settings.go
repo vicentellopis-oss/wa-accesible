@@ -18,6 +18,7 @@ type settings struct {
 	OnlineBG      bool     `json:"en_linea_segundo_plano"`
 	ReadInvisible bool     `json:"lectura_invisible"`
 	Balloon       bool     `json:"globo_segundo_plano"`
+	VerbalBG      bool     `json:"verbalizar_segundo_plano"`
 	BGText        bool     `json:"texto_segundo_plano"`
 	NotifyV       int      `json:"modo_aviso_v"` // 0 unset, else mode+1
 	MicName       string   `json:"microfono"`    // "" = Windows default
@@ -36,7 +37,7 @@ func dataDir() string {
 }
 
 func loadSettings() settings {
-	s := settings{SendReceipts: true, ReadSent: true, Sounds: true, StatusVoice: false, FontSize: 11, Typing: true, Balloon: true}
+	s := settings{SendReceipts: true, ReadSent: true, Sounds: true, StatusVoice: false, FontSize: 11, Typing: true, Balloon: true, VerbalBG: true}
 	if b, err := os.ReadFile(filepath.Join(dataDir(), "ajustes.json")); err == nil {
 		json.Unmarshal(b, &s)
 	}

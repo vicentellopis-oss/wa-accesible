@@ -18,7 +18,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.77"
+const appVersion = "0.78"
 
 type viewKind int
 
@@ -2520,6 +2520,8 @@ func main() {
 			}
 		case walk.KeyF11:
 			toggle(&cfg.Balloon, "Globo de aviso en segundo plano")
+		case walk.KeyF10:
+			toggle(&cfg.VerbalBG, "Verbalizar avisos en segundo plano")
 		case walk.KeyF12:
 			cfg.NotifyV = (cfg.notifyMode()+1)%3 + 1
 			cfg.save()
@@ -2724,7 +2726,9 @@ func main() {
 					}
 					msg += ". Último de " + who + ": " + t
 				}
-				speak(msg)
+				if cfg.VerbalBG {
+					speak(msg)
+				}
 				if hidden && cfg.Balloon && ni != nil {
 					title := cnt
 					body := ""
@@ -3013,7 +3017,9 @@ func main() {
 					}
 					msg += ": " + t
 				}
-				speak(msg)
+				if cfg.VerbalBG {
+					speak(msg)
+				}
 				if hidden && cfg.Balloon && ni != nil {
 					body := "Abre WhatsApp accesible para leerlo"
 					if mode >= 1 {
