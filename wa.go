@@ -104,6 +104,7 @@ type WA struct {
 	State    string
 	vcalls   *voip.Client
 	grpMu    sync.Mutex
+	muteMu   sync.Mutex
 	grpCache []chatRow
 	grpAt    time.Time
 	lastCR   atomic.Int64
@@ -158,6 +159,8 @@ func (w *WA) Start() error {
 	w.initStatusDB()
 	w.initViewDB()
 	w.initReactDB()
+	w.db.Exec(`CREATE TABLE IF NOT EXISTS mutepend(jid TEXT PRIMARY KEY, until INTEGER NOT NULL)`)
+	go w.muteLoop()
 	w.db.Exec(`DROP TABLE IF EXISTS sched`)
 	os.Remove(filepath.Join(dataDir(), "programados.json"))
 	w.db.Exec(`CREATE TABLE IF NOT EXISTS ibtn(chat TEXT NOT NULL, id TEXT NOT NULL, proto BLOB, PRIMARY KEY(id, chat))`)
@@ -1523,13 +1526,78 @@ func (w *WA) SetMute(chat string, mute bool, dur time.Duration) {
 	if err != nil {
 		return
 	}
+	_ = j
+	// Queda anotado y se envía en cuanto hay conexión; si ahora no la hay, se reintenta solo.
+	w.db.Exec(`INSERT OR REPLACE INTO mutepend(jid, until) VALUES(?,?)`, chat, until)
 	go func() {
-		ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
-		defer cancel()
-		if err := w.cli.SendAppState(ctx, appstate.BuildMute(j, mute, dur)); err != nil && w.OnError != nil {
-			w.OnError("Silenciado solo en este programa, no he podido sincronizarlo con el móvil")
+		if !w.flushMutes() && w.OnError != nil {
+			w.OnError("Sin conexión: el silencio queda pendiente y se enviará al móvil cuando vuelva")
 		}
 	}()
+}
+
+// flushMutes sends the pending mute changes to WhatsApp. It returns false while something is still pending.
+func (w *WA) flushMutes() bool {
+	w.muteMu.Lock()
+	defer w.muteMu.Unlock()
+	rows, err := w.db.Query(`SELECT jid, until FROM mutepend`)
+	if err != nil {
+		return true
+	}
+	type pm struct {
+		jid   string
+		until int64
+	}
+	var list []pm
+	for rows.Next() {
+		var p pm
+		rows.Scan(&p.jid, &p.until)
+		list = append(list, p)
+	}
+	rows.Close()
+	ok := true
+	for _, p := range list {
+		if p.until > 0 && p.until <= time.Now().Unix() {
+			w.db.Exec(`DELETE FROM mutepend WHERE jid=?`, p.jid)
+			continue
+		}
+		j, err := types.ParseJID(p.jid)
+		if err != nil {
+			w.db.Exec(`DELETE FROM mutepend WHERE jid=?`, p.jid)
+			continue
+		}
+		if w.cli == nil || !w.cli.IsConnected() {
+			ok = false
+			continue
+		}
+		var pi appstate.PatchInfo
+		switch {
+		case p.until == 0:
+			pi = appstate.BuildMute(j, false, 0)
+		case p.until >= 1<<39:
+			pi = appstate.BuildMute(j, true, 0)
+		default:
+			ms := p.until * 1000
+			pi = appstate.BuildMuteAbs(j, true, &ms)
+		}
+		ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
+		err = w.cli.SendAppState(ctx, pi)
+		cancel()
+		if err != nil {
+			ok = false
+			continue
+		}
+		w.db.Exec(`DELETE FROM mutepend WHERE jid=?`, p.jid)
+	}
+	return ok
+}
+
+func (w *WA) muteLoop() {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		w.flushMutes()
+	}
 }
 
 func (w *WA) SetArchived(chat string, archive bool) {

@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.92"
+const appVersion = "0.93"
 
 type viewKind int
 
@@ -281,6 +281,8 @@ func main() {
 		memBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
 		menChatBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
 	}
+	var refreshChatsFn func()
+	var muteTimer *time.Timer
 	refreshChats := func() {
 		sel := ""
 		if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
@@ -309,7 +311,25 @@ func main() {
 		if len(cm.rows) > 0 {
 			chatLB.SetCurrentIndex(idx)
 		}
+		// al caducar un silencio, la lista se repinta sola
+		next := int64(0)
+		for _, r := range cm.rows {
+			if r.MutedUntil > time.Now().Unix() && r.MutedUntil < 1<<39 && (next == 0 || r.MutedUntil < next) {
+				next = r.MutedUntil
+			}
+		}
+		if muteTimer != nil {
+			muteTimer.Stop()
+		}
+		if next > 0 {
+			d := time.Until(time.Unix(next, 0)) + time.Second
+			if d > 6*time.Hour {
+				d = 6 * time.Hour
+			}
+			muteTimer = time.AfterFunc(d, func() { ui(func() { refreshChatsFn() }) })
+		}
 	}
+	refreshChatsFn = refreshChats
 	sepIndex := func() int {
 		for i, r := range curRows {
 			if r.Sep {

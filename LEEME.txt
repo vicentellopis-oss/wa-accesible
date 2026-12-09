@@ -1,3 +1,5 @@
+NOVEDADES 0.93: silenciar chats con mala conexión. Si silencias un chat sin conexión, queda pendiente y se envía solo al móvil cuando vuelve (avisa de que está pendiente). Y la lista de chats se actualiza sola cuando acaba el silencio de un chat, sin tener que refrescar.
+
 NOVEDADES 0.92: Mayúsculas+Intro en el cuadro de escribir mensaje baja de línea en vez de enviar. Intro solo sigue enviando. El mensaje con varias líneas se envía tal cual, con sus saltos. El cuadro crece según escribes.
 
 NOVEDADES 0.91: en la lista de chats, un chat silenciado con tiempo dice "silenciado hasta las HH:MM" (si es para siempre, "silenciado"), como en Android.
