@@ -26,6 +26,7 @@ type statusRow struct {
 }
 
 func (w *WA) initStatusDB() {
+	defer w.db.Exec(`DELETE FROM statuses WHERE text='[mensaje no compatible]'`)
 	defer w.db.Exec(`ALTER TABLE statuses ADD COLUMN raw TEXT NOT NULL DEFAULT ''`)
 	w.db.Exec(`CREATE TABLE IF NOT EXISTS statuses(id TEXT PRIMARY KEY, sender TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0, mine INTEGER NOT NULL DEFAULT 0)`)
 }
@@ -41,6 +42,16 @@ func (w *WA) handleStatus(e *events.Message) {
 		return
 	}
 	m := e.Message
+	// envoltorios que whatsmeow no abre: el contenido real va dentro
+	for i := 0; i < 4; i++ {
+		if d := m.GetDocumentWithCaptionMessage().GetMessage(); d != nil {
+			m = d
+		} else if d := m.GetAssociatedChildMessage().GetMessage(); d != nil {
+			m = d
+		} else {
+			break
+		}
+	}
 	var kind, text string
 	switch {
 	case m.GetImageMessage() != nil:
@@ -67,6 +78,11 @@ func (w *WA) handleStatus(e *events.Message) {
 	default:
 		kind, text = "text", textOf(m)
 		if text == "" {
+			return
+		}
+		if text == "[mensaje no compatible]" {
+			// no es un estado que podamos mostrar (claves de grupo, plantillas, anuncios...): no se guarda
+			logCall("estado ignorado, tipo no reconocido: %s", msgTypes(m))
 			return
 		}
 	}

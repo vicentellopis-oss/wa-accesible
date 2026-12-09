@@ -169,6 +169,7 @@ func (w *WA) AnswerCall(onEnd func(reason string)) (name string, rerr error) {
 	w.callMu.Lock()
 	w.call.Ringing = false
 	w.callMu.Unlock()
+	w.trackCall(h, false)
 	w.attachCall(h, stop, audio, ci.Name, onEnd)
 	return ci.Name, nil
 }
@@ -225,7 +226,12 @@ func (w *WA) attachCall(h *voip.CallHandle, stop func(), audio *voip.PCMAudio, n
 }
 
 // PlaceCall starts a voice call to a person (not a group). It returns once the call is ringing.
-func (w *WA) PlaceCall(chat, name string, onEnd func(string)) (rerr error) {
+func (w *WA) PlaceCall(chat, name string, onEnd func(string)) error {
+	return w.PlaceCallV(chat, name, false, onEnd)
+}
+
+// PlaceCallV like PlaceCall; with video=true the offer is a video call (person chats only).
+func (w *WA) PlaceCallV(chat, name string, video bool, onEnd func(string)) (rerr error) {
 	defer func() {
 		if m := recovered("llamar"); m != "" {
 			rerr = errors.New(m)
@@ -269,10 +275,32 @@ func (w *WA) PlaceCall(chat, name string, onEnd func(string)) (rerr error) {
 	defer cancel()
 	var h *voip.CallHandle
 	opts := voip.CallOptions{AudioSource: audio, AudioSink: audio}
+	if video && j.Server == types.GroupServer {
+		stop()
+		audio.Close()
+		return errors.New("las videollamadas solo se pueden hacer a una persona")
+	}
+	if video {
+		w.ensureVideoSink()
+		camState.mu.Lock()
+		opts.VideoSource, opts.VideoSink = camState.src, camState.sink
+		camState.mu.Unlock()
+	}
 	if j.Server == types.GroupServer {
 		h, err = c.GroupCall(ctx, targets, voip.GroupCallOptions{CallOptions: opts, GroupJID: &j, ExcludeLocalUser: true})
 	} else {
 		h, err = c.CallDirect(ctx, j, opts)
+		if err != nil && video {
+			logCall("llamar: con vídeo falló (%v), pruebo solo audio", err)
+			resetCamera()
+			video = false
+			h, err = c.CallDirect(ctx, j, voip.CallOptions{AudioSource: audio, AudioSink: audio})
+		}
+	}
+	if err == nil && video {
+		camState.mu.Lock()
+		camState.started = true
+		camState.mu.Unlock()
 	}
 	if err != nil {
 		stop()
@@ -281,6 +309,8 @@ func (w *WA) PlaceCall(chat, name string, onEnd func(string)) (rerr error) {
 		return err
 	}
 	logCall("llamar: sonando")
+	w.logCallStart(h.CallID(), w.canon(j).String(), name, time.Now(), true, video, j.Server == types.GroupServer)
+	w.trackCall(h, true)
 	w.attachCall(h, stop, audio, name, onEnd)
 	return nil
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.93"
+const appVersion = "0.98"
 
 type viewKind int
 
@@ -139,6 +139,22 @@ func main() {
 	var input *walk.TextEdit
 	var status, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl *walk.Label
 	var callBtn *walk.PushButton
+	var tabBtn0, tabBtn1, tabBtn2, vcallBtn *walk.PushButton
+	tab := 0 // 0 chats, 1 estados, 2 llamadas
+	chatIdx := func() int {
+		if tab != 0 || chatLB == nil {
+			return -1
+		}
+		return chatLB.CurrentIndex()
+	}
+	var tabEnter func()
+	stFilter := 0 // 0 no vistos, 1 vistos
+	var statFiltBtn *walk.PushButton
+	var refreshTabFwd func(bool)
+	lastTabN := 0
+	var myStatuses func()
+	var tabDelete func()
+	var setTab func(int)
 	var reactBtn *walk.PushButton
 	var showReact func()
 	var muteBtn *walk.PushButton
@@ -149,7 +165,7 @@ func main() {
 	for k, t := range []string{"30 minutos", "1 hora", "8 horas", "24 horas", "Siempre", "Quitar el silencio"} {
 		k := k
 		muteItems = append(muteItems, Action{Text: t, OnTriggered: func() {
-			if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+			if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 				muteIdx(cm.rows[i].JID, cm.rows[i].Name, k)
 			}
 		}})
@@ -258,16 +274,20 @@ func main() {
 		codeLbl.SetVisible(pair && lastCode != "")
 		codeEdit.SetVisible(pair && lastCode != "")
 		chatsLbl.SetVisible(list)
+		tabBtn0.SetVisible(list)
+		statFiltBtn.SetVisible(list && tab == 1)
+		tabBtn1.SetVisible(list)
+		tabBtn2.SetVisible(list)
 		chatLB.SetVisible(list)
-		filtBtn.SetVisible(list)
-		newBtn.SetVisible(list)
-		arcBtn.SetVisible(list)
-		muteBtn.SetVisible(list)
-		syncBtn.SetVisible(list)
-		statBtn.SetVisible(list)
-		rcptBtn.SetVisible(list)
-		keepBtn.SetVisible(list)
-		updBtn.SetVisible(list && pendingUpdate != "")
+		filtBtn.SetVisible(list && tab == 0)
+		newBtn.SetVisible(list && tab == 0)
+		arcBtn.SetVisible(list && tab == 0)
+		muteBtn.SetVisible(list && tab == 0)
+		syncBtn.SetVisible(list && tab == 0)
+		statBtn.SetVisible(list && tab == 0)
+		rcptBtn.SetVisible(list && tab == 0)
+		keepBtn.SetVisible(list && tab == 0)
+		updBtn.SetVisible(list && tab == 0 && pendingUpdate != "")
 		msgsLbl.SetVisible(ch)
 		msgLB.SetVisible(ch)
 		inLbl.SetVisible(ch)
@@ -278,6 +298,7 @@ func main() {
 		speedBtn.SetVisible(ch)
 		speedBtn.SetText(map[int]string{100: "Velocidad normal", 150: "Velocidad rápida", 200: "Velocidad muy rápida"}[speedPct()])
 		callBtn.SetVisible(ch && !strings.HasSuffix(curChat, "@g.us"))
+		vcallBtn.SetVisible(ch && !strings.HasSuffix(curChat, "@g.us"))
 		memBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
 		menChatBtn.SetVisible(ch && strings.HasSuffix(curChat, "@g.us"))
 	}
@@ -285,7 +306,7 @@ func main() {
 	var muteTimer *time.Timer
 	refreshChats := func() {
 		sel := ""
-		if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+		if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 			sel = cm.rows[i].JID
 		}
 		cm.rows = nil
@@ -309,7 +330,9 @@ func main() {
 			}
 		}
 		if len(cm.rows) > 0 {
-			chatLB.SetCurrentIndex(idx)
+			if tab == 0 {
+				chatLB.SetCurrentIndex(idx)
+			}
 		}
 		// al caducar un silencio, la lista se repinta sola
 		next := int64(0)
@@ -1108,7 +1131,7 @@ func main() {
 	lastPres := ""
 	var applyPresFn func(bool)
 	openChat := func() {
-		i := chatLB.CurrentIndex()
+		i := chatIdx()
 		if i < 0 || i >= len(cm.rows) {
 			return
 		}
@@ -1202,6 +1225,16 @@ func main() {
 				Label{Text: "Escribe un nombre para buscar, o un número con prefijo de país"},
 				LineEdit{AssignTo: &qe, Accessibility: Accessibility{Name: "Buscar por nombre, o escribir un número con prefijo de país"},
 					OnTextChanged: func() { update() }},
+				PushButton{Text: "Limpiar búsqueda", Accessibility: Accessibility{Name: "Limpiar búsqueda. Borra todo el texto del buscador"}, OnClicked: func() {
+					if qe.Text() == "" {
+						sayVoice("El buscador ya está vacío")
+						qe.SetFocus()
+						return
+					}
+					qe.SetText("")
+					qe.SetFocus()
+					sayVoice(fmt.Sprintf("Búsqueda limpiada, %d resultados", len(rm.rows)))
+				}},
 				ListBox{AssignTo: &lb, Model: rm, Accessibility: Accessibility{Name: "Resultados"}, OnItemActivated: func() { choose() }},
 				PushButton{AssignTo: &okBtn, Text: "Abrir chat", Accessibility: Accessibility{Name: "Abrir chat"}, OnClicked: func() { choose() }},
 				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
@@ -1541,22 +1574,29 @@ func main() {
 			chatLB.SetFocus()
 		}
 	}
+	var placeCallTo func(chat, name string, video bool)
 	placeCall = func() {
 		if view != vChat || curChat == "" {
 			sayVoice("Abre primero el chat de la persona a la que quieres llamar")
 			return
 		}
-		chat, name := curChat, curName
+		placeCallTo(curChat, curName, false)
+	}
+	placeCallTo = func(chat, name string, video bool) {
 		callPlaceDone.Store(false)
 		callPlacing.Store(true)
-		sayVoice("Llamando a " + name)
+		if video {
+			sayVoice("Videollamando a " + name)
+		} else {
+			sayVoice("Llamando a " + name)
+		}
 		go func() {
 			defer func() {
 				if msg := recovered("Llamar"); msg != "" {
 					ui(func() { sayVoice(msg) })
 				}
 			}()
-			err := wa.PlaceCall(chat, name, func(n string) {
+			err := wa.PlaceCallV(chat, name, video, func(n string) {
 				callPlacing.Store(false)
 				ui(func() {
 					closeCallWindow()
@@ -1576,6 +1616,214 @@ func main() {
 			})
 		}()
 	}
+	// Pestañas: Chats, Estados, Llamadas. Comparten la lista principal; Control 1, 2 y 3 cambian de pestaña.
+	var callRows []CallRow
+	tabLabels := func() []string {
+		var out []string
+		switch tab {
+		case 1:
+			mine := wa.MyStatuses()
+			views := 0
+			for _, r := range mine {
+				views += wa.StatusViewCount(r.ID)
+			}
+			switch {
+			case len(mine) == 0:
+				out = append(out, "Mis estados, no tienes estados activos")
+			case views == 0:
+				out = append(out, fmt.Sprintf("Mis estados, %d activos, nadie los ha visto aún. Intro: quién los ha visto y borrarlos", len(mine)))
+			default:
+				out = append(out, fmt.Sprintf("Mis estados, %d activos, %d visualizaciones. Intro: quién los ha visto y borrarlos", len(mine), views))
+			}
+			// por persona: sigue en "no vistos" hasta que ha visto TODOS sus estados
+			type pp struct {
+				name          string
+				total, unseen int
+				ts            int64
+			}
+			var order []string
+			ppl := map[string]*pp{}
+			for _, r := range wa.StatusList() {
+				if r.Mine {
+					continue
+				}
+				p := ppl[r.Sender]
+				if p == nil {
+					p = &pp{name: r.Name}
+					ppl[r.Sender] = p
+					order = append(order, r.Sender)
+				}
+				p.total++
+				if !r.Seen {
+					p.unseen++
+				}
+				if r.TS > p.ts {
+					p.ts = r.TS
+				}
+			}
+			for _, k := range order {
+				p := ppl[k]
+				if (stFilter == 0) != (p.unseen > 0) {
+					continue
+				}
+				hm := time.Unix(p.ts, 0).Format("15:04")
+				if time.Unix(p.ts, 0).YearDay() != time.Now().YearDay() {
+					hm = "ayer " + hm
+				}
+				l := p.name
+				if p.unseen > 0 {
+					if p.unseen == 1 {
+						l += fmt.Sprintf(", 1 estado nuevo de %d", p.total)
+					} else {
+						l += fmt.Sprintf(", %d estados nuevos de %d", p.unseen, p.total)
+					}
+				} else if p.total == 1 {
+					l += ", 1 estado, todo visto"
+				} else {
+					l += fmt.Sprintf(", %d estados, todo visto", p.total)
+				}
+				out = append(out, l+", último "+hm)
+			}
+			lastTabN = len(out) - 1
+			if lastTabN == 0 {
+				if stFilter == 0 {
+					out = append(out, "No hay estados sin ver de tus contactos")
+				} else {
+					out = append(out, "No hay estados vistos en las últimas 24 horas")
+				}
+			}
+		case 2:
+			callRows = wa.CallLog(200)
+			for _, r := range callRows {
+				out = append(out, r.Label)
+			}
+			if len(out) == 0 {
+				out = []string{"No hay llamadas en el registro. Se anotan desde esta versión; las anteriores no se pueden recuperar"}
+			}
+		}
+		return out
+	}
+	refreshTab := func(keep bool) {
+		if tab == 0 {
+			return
+		}
+		i := chatLB.CurrentIndex()
+		items := tabLabels()
+		chatLB.SetModel(items)
+		if keep && i >= 0 && i < len(items) {
+			chatLB.SetCurrentIndex(i)
+		} else if len(items) > 0 {
+			chatLB.SetCurrentIndex(0)
+		}
+	}
+	refreshTabFwd = refreshTab
+	setTab = func(t int) {
+		if view != vList || t < 0 || t > 2 {
+			return
+		}
+		if t == tab {
+			sayVoice([]string{"Chats", "Estados", "Llamadas"}[t] + ", ya estás en esta pestaña")
+			return
+		}
+		tab = t
+		names := []string{"Chats", "Estados", "Llamadas"}
+		btns := []*walk.PushButton{tabBtn0, tabBtn1, tabBtn2}
+		for i, b := range btns {
+			txt := fmt.Sprintf("%s, pestaña %d de 3", names[i], i+1)
+			if i == tab {
+				txt += ", activa"
+			}
+			b.SetText(txt)
+		}
+		if tab == 0 {
+			chatsLbl.SetText("Chats")
+			if archivedView {
+				chatsLbl.SetText("Chats archivados")
+			}
+			chatLB.SetModel(cm)
+			refreshChats()
+			setView(vList)
+			chatLB.SetFocus()
+			sayVoice(fmt.Sprintf("Chats, pestaña 1 de 3, %d", len(cm.rows)))
+			return
+		}
+		chatsLbl.SetText(names[tab])
+		setView(vList)
+		items := tabLabels()
+		chatLB.SetModel(items)
+		if len(items) > 0 {
+			chatLB.SetCurrentIndex(0)
+		}
+		chatLB.SetFocus()
+		n := len(items)
+		if tab == 1 {
+			sayVoice(fmt.Sprintf("Estados, pestaña 2 de 3. %d elementos. El primero es Mis estados", n))
+		} else if len(callRows) == 0 {
+			sayVoice("Llamadas, pestaña 3 de 3. No hay llamadas en el registro todavía")
+		} else {
+			sayVoice(fmt.Sprintf("Llamadas, pestaña 3 de 3. %d. Intro: llamar de nuevo, videollamada, abrir chat o borrar. Suprimir borra", len(callRows)))
+		}
+	}
+	tabDelete = func() {
+		i := chatLB.CurrentIndex()
+		if tab != 2 || i < 0 || i >= len(callRows) {
+			return
+		}
+		wa.DeleteCallLog(callRows[i].ID)
+		refreshTab(true)
+		sayVoice("Llamada borrada del registro")
+	}
+	tabEnter = func() {
+		if tab == 1 {
+			if chatLB.CurrentIndex() == 0 {
+				if myStatuses != nil {
+					myStatuses()
+					refreshTab(true)
+				}
+				return
+			}
+			if showStatuses != nil {
+				showStatuses()
+				refreshTab(true)
+			}
+			return
+		}
+		i := chatLB.CurrentIndex()
+		if tab != 2 || i < 0 || i >= len(callRows) {
+			return
+		}
+		r := callRows[i]
+		var dlg *walk.Dialog
+		var closeBtn *walk.PushButton
+		btns := []Widget{}
+		if !r.Group {
+			btns = append(btns,
+				PushButton{Text: "Llamar de nuevo", Accessibility: Accessibility{Name: "Llamar de nuevo a " + r.Name}, OnClicked: func() { dlg.Accept(); setTab(0); placeCallTo(r.Chat, r.Name, false) }},
+				PushButton{Text: "Videollamada", Accessibility: Accessibility{Name: "Videollamada a " + r.Name}, OnClicked: func() { dlg.Accept(); setTab(0); placeCallTo(r.Chat, r.Name, true) }},
+			)
+		}
+		btns = append(btns,
+			PushButton{Text: "Abrir chat", Accessibility: Accessibility{Name: "Abrir el chat con " + r.Name}, OnClicked: func() {
+				dlg.Accept()
+				setTab(0)
+				for _, c := range wa.Chats() {
+					if c.JID == r.Chat {
+						openChatRow(c)
+						return
+					}
+				}
+				sayVoice("No encuentro ese chat")
+			}},
+			PushButton{Text: "Borrar del registro", Accessibility: Accessibility{Name: "Borrar esta llamada del registro"}, OnClicked: func() {
+				dlg.Accept()
+				wa.DeleteCallLog(r.ID)
+				refreshTab(true)
+				sayVoice("Llamada borrada del registro")
+			}},
+			PushButton{AssignTo: &closeBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
+		)
+		_, _ = Dialog{AssignTo: &dlg, CancelButton: &closeBtn, Title: r.Label, MinSize: Size{Width: 420, Height: 240}, Layout: VBox{}, Children: btns}.Run(mw)
+	}
 	var statusOwner walk.Form
 	ownerOf := func(f walk.Form) walk.Form {
 		if f != nil {
@@ -1584,7 +1832,6 @@ func main() {
 		return mw
 	}
 	var publishStatusDlg func()
-	var myStatuses func()
 	// pickContacts shows a searchable list of contacts. Espacio marks, Intro accepts, Escape cancels.
 	pickContacts := func(owner walk.Form, title, hint string, contacts []Contact, marked map[string]bool) bool {
 		var dlg *walk.Dialog
@@ -2965,6 +3212,10 @@ func main() {
 			if walk.ModifiersDown()&walk.ModControl != 0 && installNow != nil {
 				installNow()
 			}
+		case walk.Key1, walk.Key2, walk.Key3:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift == 0 && view == vList && setTab != nil {
+				setTab(int(k - walk.Key1))
+			}
 		case walk.KeyN:
 			if walk.ModifiersDown()&walk.ModControl != 0 && newChat != nil {
 				newChat()
@@ -3008,7 +3259,7 @@ func main() {
 		case walk.KeyD:
 			if walk.ModifiersDown()&walk.ModControl != 0 && archiveChat != nil {
 				if view == vList {
-					if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+					if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 						archiveChat(cm.rows[i].JID, cm.rows[i].Name, !cm.rows[i].Archived)
 					}
 				} else if view == vChat {
@@ -3040,7 +3291,7 @@ func main() {
 		case walk.KeyF10:
 			if walk.ModifiersDown()&walk.ModControl != 0 && muteChat != nil {
 				if view == vList {
-					if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+					if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 						muteChat(cm.rows[i].JID, cm.rows[i].Name)
 					}
 				} else if view == vChat {
@@ -3157,6 +3408,7 @@ func main() {
 	wa.OnError = func(m string) { ui(func() { sayVoice(m) }) }
 	var pendMu sync.Mutex
 	chatsPending, msgsPending := false, false
+	wa.OnCalls = func() { ui(func() { if tab == 2 { refreshTab(true) } }) }
 	wa.OnChats = func() {
 		pendMu.Lock()
 		if chatsPending {
@@ -3824,7 +4076,7 @@ func main() {
 		case vChat:
 			chat = curChat
 		case vList:
-			if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+			if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 				chat = cm.rows[i].JID
 			}
 		}
@@ -3849,21 +4101,39 @@ func main() {
 			PushButton{AssignTo: &pairBtn, Visible: false, Text: "Obtener código", Accessibility: Accessibility{Name: "Obtener código"}, OnClicked: func() { doPair() }},
 			Label{AssignTo: &codeLbl, Visible: false, Text: "Código de vinculación"},
 			LineEdit{AssignTo: &codeEdit, Visible: false, ReadOnly: true, Accessibility: Accessibility{Name: "Código de vinculación"}},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				PushButton{AssignTo: &tabBtn0, Text: "Chats, pestaña 1 de 3, activa", Visible: false, OnClicked: func() { setTab(0) }},
+				PushButton{AssignTo: &tabBtn1, Text: "Estados, pestaña 2 de 3", Visible: false, OnClicked: func() { setTab(1) }},
+				PushButton{AssignTo: &tabBtn2, Text: "Llamadas, pestaña 3 de 3", Visible: false, OnClicked: func() { setTab(2) }},
+			}},
 			Label{AssignTo: &chatsLbl, Text: "Chats", Accessibility: Accessibility{Name: "Chats"}},
 			ListBox{AssignTo: &chatLB, Model: cm, StretchFactor: 3,
 				Accessibility: Accessibility{Name: "Lista de chats"},
 				ContextMenuItems: []MenuItem{
 					Menu{Text: "Silenciar", Items: muteItems},
 					Action{Text: "Archivar o desarchivar chat", OnTriggered: func() {
-						if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+						if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 							archiveChat(cm.rows[i].JID, cm.rows[i].Name, !cm.rows[i].Archived)
 						}
 					}},
 				},
-				OnItemActivated: func() { openChat() }},
+				OnKeyDown: func(k walk.Key) {
+					if k == walk.KeyDelete && tab == 2 && tabDelete != nil {
+						tabDelete()
+					}
+				},
+				OnItemActivated: func() {
+					if tab != 0 {
+						if tabEnter != nil {
+							tabEnter()
+						}
+						return
+					}
+					openChat()
+				}},
 			PushButton{AssignTo: &newBtn, Text: "Nuevo chat o buscar", Visible: false, Accessibility: Accessibility{Name: "Nuevo chat o buscar"}, OnClicked: func() { newChat() }},
 			PushButton{AssignTo: &muteBtn, Text: "Silenciar chat", Visible: false, Accessibility: Accessibility{Name: "Silenciar chat. Elige cuánto tiempo, o quita el silencio. También con Control F10"}, OnClicked: func() {
-				if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+				if i := chatIdx(); i >= 0 && i < len(cm.rows) {
 					muteChat(cm.rows[i].JID, cm.rows[i].Name)
 				} else {
 					sayVoice("Elige primero un chat en la lista")
@@ -3873,6 +4143,16 @@ func main() {
 			PushButton{AssignTo: &filtBtn, Text: "Filtro: todos", Visible: false, Accessibility: Accessibility{Name: "Filtro: todos. Cambia entre todos, no leídos y grupos"}, OnClicked: func() { cycleFilter() }},
 			PushButton{AssignTo: &rcptBtn, Text: rcptText(), Visible: false, Accessibility: Accessibility{Name: rcptText()}, OnClicked: func() { toggleReceipts() }},
 			PushButton{AssignTo: &keepBtn, Text: keepText(), Visible: false, Accessibility: Accessibility{Name: keepText()}, OnClicked: func() { toggleKeep() }},
+			PushButton{AssignTo: &statFiltBtn, Text: "Filtro: no vistos", Visible: false, Accessibility: Accessibility{Name: "Filtro de estados: no vistos. Cambia entre no vistos y vistos"}, OnClicked: func() {
+				stFilter = 1 - stFilter
+				n := []string{"no vistos", "vistos"}[stFilter]
+				statFiltBtn.SetText("Filtro: " + n)
+				statFiltBtn.Accessibility().SetName("Filtro de estados: " + n + ". Cambia entre no vistos y vistos")
+				if refreshTabFwd != nil {
+					refreshTabFwd(false)
+				}
+				sayVoice(fmt.Sprintf("Filtro: %s, %d personas", n, lastTabN))
+			}},
 			PushButton{AssignTo: &statBtn, Text: "Estados", Visible: false, Accessibility: Accessibility{Name: "Estados"}, OnClicked: func() { showStatuses() }},
 			PushButton{AssignTo: &syncBtn, Text: "Sincronizar chats", Visible: false, Accessibility: Accessibility{Name: "Sincronizar chats"}, OnClicked: func() { syncArch() }},
 			PushButton{AssignTo: &updBtn, Text: "Actualizar ahora", Visible: false, Accessibility: Accessibility{Name: "Actualizar ahora"}, OnClicked: func() { installNow() }},
@@ -3912,6 +4192,11 @@ func main() {
 			TextEdit{AssignTo: &input, CompactHeight: true, VScroll: true, Visible: false, Accessibility: Accessibility{Name: "Escribir mensaje"}},
 			PushButton{AssignTo: &sendBtn, Text: "Enviar", Visible: false, Accessibility: Accessibility{Name: "Enviar"}, OnClicked: send},
 			PushButton{AssignTo: &callBtn, Text: "Llamar", Visible: false, Accessibility: Accessibility{Name: "Llamar"}, OnClicked: func() { placeCall() }},
+			PushButton{AssignTo: &vcallBtn, Text: "Videollamada", Visible: false, Accessibility: Accessibility{Name: "Videollamada. Llama a esta persona con vídeo"}, OnClicked: func() {
+				if view == vChat && curChat != "" {
+					placeCallTo(curChat, curName, true)
+				}
+			}},
 			PushButton{AssignTo: &speedBtn, Text: "Velocidad normal", Visible: false, Accessibility: Accessibility{Name: "Velocidad de las notas de voz"}, OnClicked: func() { toggleSpeed() }},
 			PushButton{AssignTo: &reactBtn, Text: "Reaccionar", Visible: false, Accessibility: Accessibility{Name: "Reaccionar al mensaje seleccionado"}, OnClicked: func() { showReact() }},
 			PushButton{AssignTo: &attBtn, Text: "Adjuntar", Visible: false, Accessibility: Accessibility{Name: "Adjuntar"}, OnClicked: func() { attachMenu() }},
@@ -3938,7 +4223,7 @@ func main() {
 			return
 		}
 		mw.SetFont(f)
-		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, muteBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn, pairBtn} {
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, vcallBtn, tabBtn0, tabBtn1, tabBtn2, updBtn, newBtn, memBtn, menChatBtn, arcBtn, muteBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn, pairBtn} {
 			w.SetFont(f)
 		}
 	}
@@ -4029,10 +4314,10 @@ func main() {
 		}
 	})
 	chatLB.KeyDown().Attach(func(k walk.Key) {
-		if k != walk.KeySpace || view != vList {
+		if k != walk.KeySpace || view != vList || tab != 0 {
 			return
 		}
-		i := chatLB.CurrentIndex()
+		i := chatIdx()
 		if i < 0 || i >= len(cm.rows) {
 			return
 		}

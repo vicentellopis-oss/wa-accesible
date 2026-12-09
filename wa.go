@@ -95,6 +95,7 @@ type WA struct {
 	OnError      func(msg string)
 	OnCall       func(name, kind string)
 	OnCallEnd    func(name, how string)
+	OnCalls      func()
 	OnSynced     func()
 
 	// one WA per linked account; Dir is its data folder, Name what the user calls it
@@ -157,6 +158,7 @@ func (w *WA) Start() error {
 	}
 	w.db = db
 	w.initStatusDB()
+	w.initCallLog()
 	w.initViewDB()
 	w.initReactDB()
 	w.db.Exec(`CREATE TABLE IF NOT EXISTS mutepend(jid TEXT PRIMARY KEY, until INTEGER NOT NULL)`)
@@ -1640,6 +1642,8 @@ func (w *WA) handleCallOffer(e *events.CallOffer) {
 	w.callMu.Lock()
 	w.call = callInfo{Creator: creator, ID: e.CallID, Name: name, Ringing: true, Group: group, Video: e.Data != nil && e.Data.GetChildByTag("video").Tag == "video"}
 	w.callMu.Unlock()
+	w.logCallStart(e.CallID, chat.String(), name, e.Timestamp, false, e.Data != nil && e.Data.GetChildByTag("video").Tag == "video", group)
+	w.publishCalls()
 	if !skipChat(chat) {
 		w.store(chat, "call-"+e.CallID, e.Timestamp, false, name, "[llamada entrante]", stSent, false)
 		if w.OnMsgs != nil {
@@ -1665,12 +1669,17 @@ func (w *WA) handleCallEnd(id, how string) {
 	w.callMu.Unlock()
 	chat := w.canon(c.Creator)
 	text := "[llamada perdida]"
+	cst := "missed"
 	if how == "accept" {
 		text = "[llamada contestada en otro dispositivo]"
+		cst = "other_device"
 	}
 	if how == "reject" {
 		text = "[llamada rechazada]"
+		cst = "rejected"
 	}
+	w.logCallStatus(id, cst)
+	w.publishCalls()
 	if !skipChat(chat) {
 		w.db.Exec(`UPDATE msgs SET text=? WHERE id=? AND chat=?`, text, "call-"+id, chat.String())
 		if w.OnMsgs != nil {

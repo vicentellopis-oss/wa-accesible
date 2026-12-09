@@ -30,7 +30,7 @@ Ver [PRIVACY.md](PRIVACY.md). En resumen: el programa solo habla con los servido
 
 ## Llamadas / Calls
 
-Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.93
+Voz, grupos y vídeo (cámara y vídeo recibido opcional) con teclado y NVDA. Versión actual: 0.98
 
 ## Code signing policy
 

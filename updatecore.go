@@ -20,7 +20,6 @@ import (
 // web server cannot make clients install a different program.
 const updatePubKeyB64 = "NIoYDfd1vyVeS57yfWXPQWv/Zv1MmVrLdd/0ReyyyFI="
 
-var updateBase = "https://conecta.vicentellopis.es/wa-update/"
 
 type manifest struct {
 	Version string `json:"version"`
@@ -127,3 +126,5 @@ func checkForUpdate(current, dir, have string) (string, string, error) {
 	}
 	return dst, m.Version, nil
 }
+
+var updateBase = "https://conecta.vicentellopis.es/wa-update/pub/"

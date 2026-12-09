@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"context"
 	"errors"
 	"image"
@@ -119,7 +120,10 @@ func (w *WA) ToggleCamera() (on bool, rerr error) {
 		verr = h.StartVideo(ctx, camState.src, camState.sink)
 	} else {
 		verr = h.ResumeVideo(ctx, camState.src, camState.sink)
-		if verr != nil {
+		if verr != nil && strings.Contains(verr.Error(), "already sending") {
+			logCall("cámara: el vídeo ya estaba en marcha desde el inicio de la llamada, se da por activado")
+			verr = nil
+		} else if verr != nil {
 			logCall("cámara: ResumeVideo %v, pruebo StartVideo", verr)
 			verr = h.StartVideo(ctx, camState.src, camState.sink)
 		}
