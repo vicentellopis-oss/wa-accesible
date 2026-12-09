@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.86"
+const appVersion = "0.92"
 
 type viewKind int
 
@@ -45,7 +45,11 @@ func (m *chatModel) Value(i int) interface{} {
 		n += ", fijado"
 	}
 	if c.Muted {
-		n += ", silenciado"
+		if c.MutedUntil > 0 && c.MutedUntil < 1<<39 {
+			n += ", silenciado hasta las " + time.Unix(c.MutedUntil, 0).Format("15:04")
+		} else {
+			n += ", silenciado"
+		}
 	}
 	if c.Unread > 0 {
 		return fmt.Sprintf("%s, %d sin leer", n, c.Unread)
@@ -131,13 +135,25 @@ func main() {
 
 	var mw *walk.MainWindow
 	var chatLB, msgLB *walk.ListBox
-	var input, phoneEdit, codeEdit *walk.LineEdit
+	var phoneEdit, codeEdit *walk.LineEdit
+	var input *walk.TextEdit
 	var status, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl *walk.Label
 	var callBtn *walk.PushButton
 	var reactBtn *walk.PushButton
 	var showReact func()
+	var muteBtn *walk.PushButton
 	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn *walk.PushButton
 	cm := &chatModel{}
+	var muteIdx func(jid, name string, pick int)
+	var muteItems []MenuItem
+	for k, t := range []string{"30 minutos", "1 hora", "8 horas", "24 horas", "Siempre", "Quitar el silencio"} {
+		k := k
+		muteItems = append(muteItems, Action{Text: t, OnTriggered: func() {
+			if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+				muteIdx(cm.rows[i].JID, cm.rows[i].Name, k)
+			}
+		}})
+	}
 	mm := &msgModel{}
 	var clear *time.Timer
 	pendingUpdate, pendingVersion := "", ""
@@ -168,6 +184,7 @@ func main() {
 		return "Confirmaciones de lectura: desactivadas"
 	}
 	var pickOut func()
+	var muteChat func(jid, name string)
 	var toggleArchivedView func()
 	var archiveChat func(jid, name string, archive bool)
 	archivedView := false
@@ -181,6 +198,7 @@ func main() {
 	var updatePresence func()
 	recState := 0 // 0 none, 1 recording, 2 recorded (waiting for send/discard)
 	var recWav, recOgg []byte
+	var prevWav []byte // al reanudar: la grabación anterior, a la que se une el tramo nuevo
 	recSecs := 0
 	attPath := ""
 	playing := false
@@ -244,6 +262,7 @@ func main() {
 		filtBtn.SetVisible(list)
 		newBtn.SetVisible(list)
 		arcBtn.SetVisible(list)
+		muteBtn.SetVisible(list)
 		syncBtn.SetVisible(list)
 		statBtn.SetVisible(list)
 		rcptBtn.SetVisible(list)
@@ -421,6 +440,7 @@ func main() {
 			recCancel()
 		}
 		recState, recWav, recOgg, recSecs = 0, nil, nil, 0
+		prevWav = nil
 		attPath = ""
 	}
 	startRec := func() {
@@ -437,16 +457,39 @@ func main() {
 		say("Grabando. Ctrl R o Intro para parar, Escape para cancelar")
 	}
 	stopRec := func() {
+		// si falla algo al reanudar, se conserva la grabación anterior
+		fail := func(msg string) {
+			if prevWav != nil {
+				prevWav = nil
+				recState = 2
+				sayVoice(msg + ". Se conserva lo grabado antes. Intro envía, Espacio escucha, Control R reanuda, Control P programa, Escape descarta")
+				return
+			}
+			recState = 0
+			sayVoice(msg)
+		}
 		w, err := recStop()
 		if err != nil {
-			recState = 0
-			sayVoice("No se ha grabado nada")
+			fail("No se ha grabado nada")
 			return
 		}
 		if wavPeak(w) < 40 {
+			if prevWav != nil {
+				fail("El tramo nuevo está en silencio")
+				return
+			}
 			recState = 0
 			sayVoice("La grabación está en silencio. Revisa que el micrófono por defecto sea el correcto y en Configuración de Windows, Privacidad, Micrófono, que las aplicaciones de escritorio tengan permiso")
 			return
+		}
+		if prevWav != nil {
+			j, jerr := wavConcat(prevWav, w)
+			if jerr != nil {
+				fail("No he podido unir los tramos")
+				return
+			}
+			w = j
+			prevWav = nil
 		}
 		o, secs, err := wavToOgg(w)
 		if err != nil {
@@ -456,7 +499,252 @@ func main() {
 		}
 		recWav, recOgg, recSecs = w, o, secs
 		recState = 2
-		sayVoice(fmt.Sprintf("Grabado, %d segundos. Intro envía, Espacio escucha, Escape descarta", secs))
+		sayVoice(fmt.Sprintf("Grabado, %d segundos. Intro envía, Espacio escucha, Control R reanuda, Control P programa, Escape descarta", secs))
+	}
+	resumeRec := func() {
+		if recState != 2 {
+			return
+		}
+		prevWav = recWav
+		stopAudio()
+		recState = 1
+		if err := recStart(); err != nil {
+			recState = 2
+			prevWav = nil
+			sayVoice("No he podido usar el micrófono. " + err.Error())
+			return
+		}
+		play(recStartWAV)
+		say("Grabando de nuevo. Ctrl R o Intro para parar, Escape para volver a lo grabado antes")
+	}
+	// Programar: la nota se sube al servidor y él la envía a la hora elegida, con el PC apagado.
+	schedKey := func() string {
+		if cfg.ServerKey != "" {
+			return cfg.ServerKey
+		}
+		var dlg *walk.Dialog
+		var ke *walk.LineEdit
+		var okBtn, cancelBtn *walk.PushButton
+		ok := false
+		typed := ""
+		_, _ = Dialog{
+			AssignTo: &dlg, Title: "Clave del servidor", DefaultButton: &okBtn, CancelButton: &cancelBtn, MinSize: Size{Width: 420, Height: 160},
+			Layout: VBox{},
+			Children: []Widget{
+				Label{Text: "Para programar notas hace falta la clave de tu servidor. En la app del móvil: Ajustes, Copiar clave para el PC. Pégala aquí con Control V."},
+				LineEdit{AssignTo: &ke, PasswordMode: true, Accessibility: Accessibility{Name: "Clave del servidor, pega con Control V"}},
+				PushButton{AssignTo: &okBtn, Text: "Guardar", Accessibility: Accessibility{Name: "Guardar"}, OnClicked: func() {
+					// el texto se lee aquí: al cerrarse el diálogo el cuadro ya no existe y devolvería vacío
+					typed = strings.Join(strings.Fields(ke.Text()), "")
+					ok = true
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		k := ""
+		if ok {
+			k = typed
+		}
+		if k == "" {
+			return ""
+		}
+		cfg.ServerKey = k
+		cfg.save()
+		sayVoice("Clave guardada")
+		return k
+	}
+	// pickWhen pide día y hora. Devuelve false si se cancela.
+	pickWhen := func(title string) (time.Time, bool) {
+		now := time.Now()
+		def := now.Add(time.Hour).Truncate(time.Hour)
+		dayDef := "hoy"
+		if def.Day() != now.Day() {
+			dayDef = "mañana"
+		}
+		var dlg *walk.Dialog
+		var de, he *walk.LineEdit
+		var okBtn, cancelBtn *walk.PushButton
+		var when time.Time
+		ok := false
+		_, _ = Dialog{
+			AssignTo: &dlg, Title: title, DefaultButton: &okBtn, CancelButton: &cancelBtn, MinSize: Size{Width: 420, Height: 220},
+			Layout: VBox{},
+			Children: []Widget{
+				Label{Text: "Día: hoy, mañana, o día y mes como 15/12. Hora en formato de 24 horas, como 18:30."},
+				Label{Text: "Día"},
+				LineEdit{AssignTo: &de, Text: dayDef, Accessibility: Accessibility{Name: "Día. Hoy, mañana, o día y mes como 15/12"}},
+				Label{Text: "Hora"},
+				LineEdit{AssignTo: &he, Text: fmt.Sprintf("%02d:%02d", def.Hour(), def.Minute()), Accessibility: Accessibility{Name: "Hora, formato de 24 horas, por ejemplo 18:30"}},
+				PushButton{AssignTo: &okBtn, Text: "Programar", Accessibility: Accessibility{Name: "Programar"}, OnClicked: func() {
+					t, err := parseWhen(de.Text(), he.Text(), time.Now())
+					if err != nil {
+						sayVoice(err.Error())
+						de.SetFocus()
+						return
+					}
+					when = t
+					ok = true
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		input.SetFocus()
+		return when, ok
+	}
+	schedAcct := func(key string) string {
+		acc := schedAccount(key)
+		if acc == "" {
+			acc = "la cuenta activa del servidor"
+		}
+		return acc
+	}
+	schedDialog := func() {
+		if recState != 2 || recOgg == nil {
+			return
+		}
+		key := schedKey()
+		if key == "" {
+			sayVoice("Sin la clave del servidor no se puede programar. Intro envía, Control P programa, Escape descarta")
+			return
+		}
+		when, ok := pickWhen("Programar nota de voz")
+		if !ok {
+			sayVoice("Sin programar. Intro envía, Control P programa, Escape descarta")
+			return
+		}
+		ogg, secs, chat, name := recOgg, recSecs, curChat, curName
+		if walk.MsgBox(mw, "Programar nota de voz", "Se enviará a "+name+" el "+whenES(when)+", con la cuenta "+schedAcct(key)+", aunque este programa esté cerrado. ¿Programar?", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+			sayVoice("Sin programar. Intro envía, Control P programa, Escape descarta")
+			return
+		}
+		sayVoice("Subiendo la nota al servidor")
+		go func() {
+			defer recovered("programar nota")
+			err := schedPost(key, chat, name, secs, when, ogg)
+			ui(func() {
+				if err != nil {
+					sayVoice("No se ha podido programar. " + err.Error() + ". La grabación sigue aquí")
+					return
+				}
+				discardRec()
+				sayVoice("Nota programada para " + name + " el " + whenES(when))
+			})
+		}()
+	}
+	// Programar el mensaje de texto que hay escrito en el cuadro de mensaje.
+	schedTextMsg := func() {
+		if view != vChat || recState != 0 {
+			return
+		}
+		txt := strings.TrimSpace(strings.ReplaceAll(input.Text(), "\r\n", "\n"))
+		if txt == "" {
+			sayVoice("Escribe primero el mensaje en el cuadro y luego pulsa Control P para programarlo")
+			input.SetFocus()
+			return
+		}
+		key := schedKey()
+		if key == "" {
+			sayVoice("Sin la clave del servidor no se puede programar")
+			input.SetFocus()
+			return
+		}
+		when, ok := pickWhen("Programar mensaje")
+		if !ok {
+			sayVoice("Sin programar. El mensaje sigue escrito")
+			return
+		}
+		chat, name := curChat, curName
+		if walk.MsgBox(mw, "Programar mensaje", "El mensaje se enviará a "+name+" el "+whenES(when)+", con la cuenta "+schedAcct(key)+", aunque este programa esté cerrado. ¿Programar?", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+			sayVoice("Sin programar. El mensaje sigue escrito")
+			input.SetFocus()
+			return
+		}
+		sayVoice("Subiendo el mensaje al servidor")
+		go func() {
+			defer recovered("programar mensaje")
+			err := schedPostText(key, chat, name, txt, when)
+			ui(func() {
+				if err != nil {
+					sayVoice("No se ha podido programar. " + err.Error() + ". El mensaje sigue escrito")
+					return
+				}
+				if curChat == chat {
+					input.SetText("")
+				}
+				sayVoice("Mensaje programado para " + name + " el " + whenES(when))
+			})
+		}()
+	}
+	schedListDlg := func() {
+		key := schedKey()
+		if key == "" {
+			return
+		}
+		sayVoice("Buscando las notas programadas")
+		go func() {
+			defer recovered("lista de programadas")
+			l, err := schedList(key)
+			ui(func() {
+				if err != nil {
+					sayVoice("No he podido consultar el servidor. " + err.Error())
+					return
+				}
+				if len(l) == 0 {
+					sayVoice("No hay nada programado")
+					return
+				}
+				rows := make([]string, len(l))
+				for i, it := range l {
+					if it.Kind == "text" {
+						tx := it.Text
+						if r := []rune(tx); len(r) > 120 {
+							tx = string(r[:120]) + "..."
+						}
+						rows[i] = fmt.Sprintf("Mensaje para %s, %s: %s", it.Name, whenES(time.Unix(it.At, 0)), tx)
+					} else {
+						rows[i] = fmt.Sprintf("Nota de voz para %s, %s, %d segundos", it.Name, whenES(time.Unix(it.At, 0)), it.Secs)
+					}
+				}
+				var dlg *walk.Dialog
+				var lb *walk.ListBox
+				var delBtn, closeBtn *walk.PushButton
+				del := func() {
+					i := lb.CurrentIndex()
+					if i < 0 || i >= len(l) {
+						return
+					}
+					if walk.MsgBox(mw, "Cancelar envío", "¿Cancelar el envío de: "+rows[i]+"?", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+						lb.SetFocus()
+						return
+					}
+					if err := schedCancel(key, l[i].ID); err != nil {
+						sayVoice("No se ha podido cancelar. " + err.Error())
+						lb.SetFocus()
+						return
+					}
+					sayVoice("Envío cancelado")
+					dlg.Accept()
+				}
+				_, _ = Dialog{
+					AssignTo: &dlg, Title: "Notas y mensajes programados", CancelButton: &closeBtn, MinSize: Size{Width: 460, Height: 260},
+					Layout: VBox{},
+					Children: []Widget{
+						ListBox{AssignTo: &lb, Model: rows, CurrentIndex: 0, Accessibility: Accessibility{Name: fmt.Sprintf("%d notas programadas. Intro o Supr cancelan el envío de la elegida", len(l))},
+							OnItemActivated: func() { del() },
+							OnKeyDown: func(k walk.Key) {
+								if k == walk.KeyDelete {
+									del()
+								}
+							}},
+						PushButton{AssignTo: &delBtn, Text: "Cancelar el envío", Accessibility: Accessibility{Name: "Cancelar el envío de la nota elegida"}, OnClicked: func() { del() }},
+						PushButton{AssignTo: &closeBtn, Text: "Cerrar", Accessibility: Accessibility{Name: "Cerrar"}, OnClicked: func() { dlg.Cancel() }},
+					},
+				}.Run(mw)
+				input.SetFocus()
+			})
+		}()
 	}
 	// enterAction handles Intro/Espacio while a recording is in progress or waiting. It reports whether it used the key.
 	enterAction := func(space bool) bool {
@@ -465,7 +753,7 @@ func main() {
 			if space {
 				return true
 			}
-			cap := strings.TrimSpace(input.Text())
+			cap := strings.TrimSpace(strings.ReplaceAll(input.Text(), "\r\n", "\n"))
 			wa.SendFile(curChat, attPath, cap)
 			input.SetText("")
 			discardRec()
@@ -511,7 +799,7 @@ func main() {
 		}
 		attPath = dlg.FilePath
 		recState = 3
-		cap := strings.TrimSpace(input.Text())
+		cap := strings.TrimSpace(strings.ReplaceAll(input.Text(), "\r\n", "\n"))
 		extra := "Sin subtítulo. Si quieres uno, escríbelo en el cuadro de mensaje."
 		if cap != "" {
 			extra = "Subtítulo: " + cap + "."
@@ -546,7 +834,7 @@ func main() {
 		}
 		attPath = pth
 		recState = 3
-		cap := strings.TrimSpace(input.Text())
+		cap := strings.TrimSpace(strings.ReplaceAll(input.Text(), "\r\n", "\n"))
 		extra := "Sin subtítulo. Si quieres uno, escríbelo en el cuadro de mensaje."
 		if cap != "" {
 			extra = "Subtítulo: " + cap + "."
@@ -569,7 +857,7 @@ func main() {
 		var lb *walk.ListBox
 		var cancelBtn *walk.PushButton
 		choice := -1
-		items := []string{"Documento", "Foto o vídeo", "Audio", "Grabar nota de voz", "Elegir micrófono", "Elegir salida de audio", "Elegir cámara"}
+		items := []string{"Documento", "Foto o vídeo", "Audio", "Grabar nota de voz", "Elegir micrófono", "Elegir salida de audio", "Elegir cámara", "Notas y mensajes programados", "Programar el mensaje escrito"}
 		_, _ = Dialog{
 			AssignTo: &dlg, CancelButton: &cancelBtn, Title: "Adjuntar", MinSize: Size{Width: 300, Height: 220},
 			Layout: VBox{},
@@ -597,6 +885,10 @@ func main() {
 		case 6:
 			pickCam()
 			input.SetFocus()
+		case 7:
+			schedListDlg()
+		case 8:
+			schedTextMsg()
 		default:
 			sayVoice("Cancelado")
 			input.SetFocus()
@@ -1011,6 +1303,50 @@ func main() {
 		} else {
 			sayVoice(name + " desarchivado")
 		}
+	}
+	muteIdx = func(jid, name string, pick int) {
+		durs := []time.Duration{30 * time.Minute, time.Hour, 8 * time.Hour, 24 * time.Hour, 0, 0}
+		opts := []string{"30 minutos", "1 hora", "8 horas", "24 horas", "siempre", ""}
+		if pick < 0 || pick > 5 {
+			return
+		}
+		if pick == 5 {
+			wa.SetMute(jid, false, 0)
+			sayVoice(name + ": silencio quitado")
+		} else {
+			wa.SetMute(jid, true, durs[pick])
+			sayVoice(name + " silenciado " + opts[pick])
+		}
+		refreshChats()
+	}
+	muteChat = func(jid, name string) {
+		opts := []string{"Silenciar 30 minutos", "Silenciar 1 hora", "Silenciar 8 horas", "Silenciar 24 horas", "Silenciar siempre", "Quitar el silencio"}
+		cur := "no está silenciado"
+		if u := wa.MutedUntil(jid); u > 0 {
+			if u >= 1<<39 {
+				cur = "está silenciado siempre"
+			} else {
+				cur = "está silenciado hasta las " + time.Unix(u, 0).Format("15:04")
+			}
+		}
+		var dlg *walk.Dialog
+		var lb *walk.ListBox
+		var cancelBtn *walk.PushButton
+		pick := -1
+		_, _ = Dialog{
+			AssignTo: &dlg, Title: "Silenciar " + name, CancelButton: &cancelBtn, MinSize: Size{Width: 380, Height: 300},
+			Layout: VBox{},
+			Children: []Widget{
+				Label{Text: name + " " + cur + ". Elige con las flechas y pulsa Intro. Escape cancela."},
+				ListBox{AssignTo: &lb, Model: opts, Accessibility: Accessibility{Name: "Duración del silencio. " + name + " " + cur},
+					OnItemActivated: func() { pick = lb.CurrentIndex(); dlg.Accept() }},
+				PushButton{AssignTo: &cancelBtn, Text: "Cancelar", Accessibility: Accessibility{Name: "Cancelar"}, OnClicked: func() { dlg.Cancel() }},
+			},
+		}.Run(mw)
+		if pick < 0 || pick >= len(opts) {
+			return
+		}
+		muteIdx(jid, name, pick)
 	}
 	var callDlg *walk.Dialog
 	onCallSay = func(s string) { ui(func() { sayVoice(s) }) }
@@ -2136,7 +2472,7 @@ func main() {
 		if enterAction(false) {
 			return
 		}
-		t := strings.TrimSpace(input.Text())
+		t := strings.TrimSpace(strings.ReplaceAll(input.Text(), "\r\n", "\n"))
 		if t == "" || curChat == "" {
 			return
 		}
@@ -2497,7 +2833,9 @@ func main() {
 					startRec()
 				case 1:
 					stopRec()
-				case 2, 3:
+				case 2:
+					resumeRec()
+				case 3:
 					discardRec()
 					startRec()
 				}
@@ -2612,6 +2950,11 @@ func main() {
 				newChat()
 			}
 		case walk.KeyP:
+			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift == 0 && view == vChat && recState == 2 {
+				schedDialog()
+			} else if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift == 0 && view == vChat && recState == 0 {
+				schedTextMsg()
+			}
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
 				exe, err := os.Executable()
 				if err != nil {
@@ -2673,6 +3016,16 @@ func main() {
 		case walk.KeyF:
 			if walk.ModifiersDown()&walk.ModControl != 0 && walk.ModifiersDown()&walk.ModShift != 0 {
 				toggle(&cfg.VerbalBG, "Verbalizar avisos en segundo plano")
+			}
+		case walk.KeyF10:
+			if walk.ModifiersDown()&walk.ModControl != 0 && muteChat != nil {
+				if view == vList {
+					if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+						muteChat(cm.rows[i].JID, cm.rows[i].Name)
+					}
+				} else if view == vChat {
+					muteChat(curChat, curName)
+				}
 			}
 		case walk.KeyF12:
 			cfg.NotifyV = (cfg.notifyMode()+1)%3 + 1
@@ -2838,8 +3191,12 @@ func main() {
 	}
 	wa.OnIncoming = func(chat, chatName, sender, text string) {
 		ui(func() {
-			if cfg.Sounds {
+			muted := wa.IsMuted(chat)
+			if cfg.Sounds && !muted {
 				play(recvWAV)
+			}
+			if muted && !(chat == curChat && view == vChat) {
+				return
 			}
 			if chat == curChat && view == vChat {
 				if sender != chatName && sender != "" {
@@ -3147,6 +3504,9 @@ func main() {
 		w.OnIncoming = func(chat, chatName, sender, text string) {
 			if act() {
 				oIncoming(chat, chatName, sender, text)
+				return
+			}
+			if w.IsMuted(chat) {
 				return
 			}
 			ui(func() {
@@ -3473,6 +3833,7 @@ func main() {
 			ListBox{AssignTo: &chatLB, Model: cm, StretchFactor: 3,
 				Accessibility: Accessibility{Name: "Lista de chats"},
 				ContextMenuItems: []MenuItem{
+					Menu{Text: "Silenciar", Items: muteItems},
 					Action{Text: "Archivar o desarchivar chat", OnTriggered: func() {
 						if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
 							archiveChat(cm.rows[i].JID, cm.rows[i].Name, !cm.rows[i].Archived)
@@ -3481,6 +3842,13 @@ func main() {
 				},
 				OnItemActivated: func() { openChat() }},
 			PushButton{AssignTo: &newBtn, Text: "Nuevo chat o buscar", Visible: false, Accessibility: Accessibility{Name: "Nuevo chat o buscar"}, OnClicked: func() { newChat() }},
+			PushButton{AssignTo: &muteBtn, Text: "Silenciar chat", Visible: false, Accessibility: Accessibility{Name: "Silenciar chat. Elige cuánto tiempo, o quita el silencio. También con Control F10"}, OnClicked: func() {
+				if i := chatLB.CurrentIndex(); i >= 0 && i < len(cm.rows) {
+					muteChat(cm.rows[i].JID, cm.rows[i].Name)
+				} else {
+					sayVoice("Elige primero un chat en la lista")
+				}
+			}},
 			PushButton{AssignTo: &arcBtn, Text: "Chats archivados", Visible: false, Accessibility: Accessibility{Name: "Chats archivados"}, OnClicked: func() { toggleArchivedView() }},
 			PushButton{AssignTo: &filtBtn, Text: "Filtro: todos", Visible: false, Accessibility: Accessibility{Name: "Filtro: todos. Cambia entre todos, no leídos y grupos"}, OnClicked: func() { cycleFilter() }},
 			PushButton{AssignTo: &rcptBtn, Text: rcptText(), Visible: false, Accessibility: Accessibility{Name: rcptText()}, OnClicked: func() { toggleReceipts() }},
@@ -3521,7 +3889,7 @@ func main() {
 				},
 				Accessibility: Accessibility{Name: "Lista de mensajes"}},
 			Label{AssignTo: &inLbl, Text: "Escribir mensaje", Visible: false},
-			LineEdit{AssignTo: &input, Visible: false, Accessibility: Accessibility{Name: "Escribir mensaje"}},
+			TextEdit{AssignTo: &input, CompactHeight: true, VScroll: true, Visible: false, Accessibility: Accessibility{Name: "Escribir mensaje"}},
 			PushButton{AssignTo: &sendBtn, Text: "Enviar", Visible: false, Accessibility: Accessibility{Name: "Enviar"}, OnClicked: send},
 			PushButton{AssignTo: &callBtn, Text: "Llamar", Visible: false, Accessibility: Accessibility{Name: "Llamar"}, OnClicked: func() { placeCall() }},
 			PushButton{AssignTo: &speedBtn, Text: "Velocidad normal", Visible: false, Accessibility: Accessibility{Name: "Velocidad de las notas de voz"}, OnClicked: func() { toggleSpeed() }},
@@ -3550,7 +3918,7 @@ func main() {
 			return
 		}
 		mw.SetFont(f)
-		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn, pairBtn} {
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, muteBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn, pairBtn} {
 			w.SetFont(f)
 		}
 	}
@@ -3682,11 +4050,11 @@ func main() {
 	muteSpace(chatLB.Handle())
 	muteCtrlChar(chatLB.Handle())
 	muteCtrlChar(msgLB.Handle())
-	muteEnter(input.Handle())
+	muteEnterKeepShift(input.Handle())
 	hookPaste(input.Handle(), pasteFn)
 	muteEnter(phoneEdit.Handle())
 	input.KeyDown().Attach(func(k walk.Key) {
-		if k == walk.KeyReturn {
+		if k == walk.KeyReturn && walk.ModifiersDown()&walk.ModShift == 0 {
 			send()
 		}
 	})
@@ -3711,6 +4079,13 @@ func main() {
 		return true
 	}
 	installEscapeHook(func() bool {
+		if recState == 1 && prevWav != nil && view == vChat && !inMenuMode() && win.GetActiveWindow() == mw.Handle() {
+			recCancel()
+			prevWav = nil
+			recState = 2
+			sayVoice("Tramo cancelado. Se conserva lo grabado antes. Intro envía, Espacio escucha, Control R reanuda, Control P programa, Escape descarta")
+			return true
+		}
 		if recState != 0 && view == vChat && !inMenuMode() && win.GetActiveWindow() == mw.Handle() {
 			discardRec()
 			sayVoice("Descartado")

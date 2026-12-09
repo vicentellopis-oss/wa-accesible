@@ -77,6 +77,23 @@ func muteEnter(hwnd win.HWND) {
 	old = win.SetWindowLongPtr(hwnd, win.GWL_WNDPROC, cb)
 }
 
+// muteEnterKeepShift is muteEnter for the multi-line message box: Enter alone is swallowed (it sends),
+// Shift+Enter goes through and the edit inserts a line break.
+func muteEnterKeepShift(hwnd win.HWND) {
+	var old uintptr
+	cb := syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
+		if msg == win.WM_CHAR && (wp == 0x0D || wp == 0x0A) {
+			shift, _, _ := pGetKeyState.Call(0x10) // VK_SHIFT
+			ctrl, _, _ := pGetKeyState.Call(0x11)
+			if shift&0x8000 == 0 || ctrl&0x8000 != 0 {
+				return 0
+			}
+		}
+		return win.CallWindowProc(old, win.HWND(h), uint32(msg), wp, lp)
+	})
+	old = win.SetWindowLongPtr(hwnd, win.GWL_WNDPROC, cb)
+}
+
 // muteCtrlChar stops a list box's built-in "jump to the item starting with this letter" from
 // firing when the letter arrives with Ctrl or Alt held (our own shortcuts, e.g. Ctrl+Mayús+F).
 // Letters on their own (with or without Shift) keep jumping; NVDA and app hotkeys use KeyDown,

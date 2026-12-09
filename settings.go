@@ -28,6 +28,7 @@ type settings struct {
 	CamName       string   `json:"camara"`          // "" = first camera
 	CamFlip       bool     `json:"camara_volteada"`
 	SendReceipts  bool     `json:"enviar_lecturas"`
+	ServerKey     string   `json:"clave_servidor"` // para notas programadas; se pega desde el móvil
 }
 
 func dataDir() string {

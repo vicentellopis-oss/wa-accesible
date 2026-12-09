@@ -43,6 +43,7 @@ type chatRow struct {
 	Archived bool
 	Pinned   bool
 	Muted    bool
+	MutedUntil int64
 }
 
 type msgRow struct {
@@ -1171,6 +1172,9 @@ func (w *WA) Chats() []chatRow {
 		c.Archived = ar == 1
 		c.Pinned = pn == 1
 		c.Muted = mu > time.Now().Unix()
+		if c.Muted {
+			c.MutedUntil = mu
+		}
 		out = append(out, c)
 	}
 	rows.Close() // the DB has a single connection: release it before resolving names
@@ -1483,6 +1487,51 @@ func (w *WA) SendVoice(chat string, ogg []byte, secs int) {
 }
 
 // SetArchived archives or unarchives a chat here and on the phone (app state sync).
+// IsMuted says whether the chat is muted right now (a mute with an end time lifts itself).
+func (w *WA) IsMuted(chat string) bool {
+	var mu int64
+	w.db.QueryRow(`SELECT COALESCE(muted,0) FROM chats WHERE jid=?`, chat).Scan(&mu)
+	return mu > time.Now().Unix()
+}
+
+// MutedUntil returns the end of the mute as unix seconds: 0 not muted, 1<<40 always.
+func (w *WA) MutedUntil(chat string) int64 {
+	var mu int64
+	w.db.QueryRow(`SELECT COALESCE(muted,0) FROM chats WHERE jid=?`, chat).Scan(&mu)
+	if mu <= time.Now().Unix() {
+		return 0
+	}
+	return mu
+}
+
+// SetMute mutes a chat for dur (0 with mute=true means always) or unmutes it, and syncs it through app state
+// so the official phone and the other linked devices follow.
+func (w *WA) SetMute(chat string, mute bool, dur time.Duration) {
+	var until int64
+	if mute {
+		if dur > 0 {
+			until = time.Now().Add(dur).Unix()
+		} else {
+			until = 1 << 40
+		}
+	}
+	w.db.Exec(`UPDATE chats SET muted=? WHERE jid=?`, until, chat)
+	if w.OnChats != nil {
+		w.OnChats()
+	}
+	j, err := types.ParseJID(chat)
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
+		defer cancel()
+		if err := w.cli.SendAppState(ctx, appstate.BuildMute(j, mute, dur)); err != nil && w.OnError != nil {
+			w.OnError("Silenciado solo en este programa, no he podido sincronizarlo con el móvil")
+		}
+	}()
+}
+
 func (w *WA) SetArchived(chat string, archive bool) {
 	w.db.Exec(`UPDATE chats SET archived=? WHERE jid=?`, b2i(archive), chat)
 	j, err := types.ParseJID(chat)
