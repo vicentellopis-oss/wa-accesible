@@ -19,7 +19,7 @@ import (
 	"github.com/lxn/win"
 )
 
-const appVersion = "0.85"
+const appVersion = "0.86"
 
 type viewKind int
 
@@ -136,7 +136,7 @@ func main() {
 	var callBtn *walk.PushButton
 	var reactBtn *walk.PushButton
 	var showReact func()
-	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn *walk.PushButton
+	var menChatBtn, sendBtn, pairBtn, attBtn, updBtn, newBtn, memBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn *walk.PushButton
 	cm := &chatModel{}
 	mm := &msgModel{}
 	var clear *time.Timer
@@ -171,6 +171,7 @@ func main() {
 	var toggleArchivedView func()
 	var archiveChat func(jid, name string, archive bool)
 	archivedView := false
+	chatFilter := 0 // 0 todos, 1 no leídos, 2 grupos
 	var newChat func()
 	var showMembers func()
 	var mentionChat func()
@@ -240,6 +241,7 @@ func main() {
 		codeEdit.SetVisible(pair && lastCode != "")
 		chatsLbl.SetVisible(list)
 		chatLB.SetVisible(list)
+		filtBtn.SetVisible(list)
 		newBtn.SetVisible(list)
 		arcBtn.SetVisible(list)
 		syncBtn.SetVisible(list)
@@ -267,9 +269,16 @@ func main() {
 		}
 		cm.rows = nil
 		for _, r := range wa.Chats() {
-			if r.Archived == archivedView {
-				cm.rows = append(cm.rows, r)
+			if r.Archived != archivedView {
+				continue
 			}
+			if chatFilter == 1 && r.Unread <= 0 {
+				continue
+			}
+			if chatFilter == 2 && !strings.HasSuffix(r.JID, "@g.us") {
+				continue
+			}
+			cm.rows = append(cm.rows, r)
 		}
 		cm.PublishItemsReset()
 		idx := 0
@@ -974,6 +983,25 @@ func main() {
 			sayVoice("Chats")
 		}
 		chatLB.SetFocus()
+	}
+	filterText := func() string {
+		switch chatFilter {
+		case 1:
+			return "Filtro: no leídos"
+		case 2:
+			return "Filtro: grupos"
+		}
+		return "Filtro: todos"
+	}
+	cycleFilter := func() {
+		if view != vList {
+			return
+		}
+		chatFilter = (chatFilter + 1) % 3
+		refreshChats()
+		filtBtn.SetText(filterText())
+		filtBtn.Accessibility().SetName(filterText())
+		sayVoice(fmt.Sprintf("%s, %d chats", filterText(), len(cm.rows)))
 	}
 	archiveChat = func(jid, name string, archive bool) {
 		wa.SetArchived(jid, archive)
@@ -3454,6 +3482,7 @@ func main() {
 				OnItemActivated: func() { openChat() }},
 			PushButton{AssignTo: &newBtn, Text: "Nuevo chat o buscar", Visible: false, Accessibility: Accessibility{Name: "Nuevo chat o buscar"}, OnClicked: func() { newChat() }},
 			PushButton{AssignTo: &arcBtn, Text: "Chats archivados", Visible: false, Accessibility: Accessibility{Name: "Chats archivados"}, OnClicked: func() { toggleArchivedView() }},
+			PushButton{AssignTo: &filtBtn, Text: "Filtro: todos", Visible: false, Accessibility: Accessibility{Name: "Filtro: todos. Cambia entre todos, no leídos y grupos"}, OnClicked: func() { cycleFilter() }},
 			PushButton{AssignTo: &rcptBtn, Text: rcptText(), Visible: false, Accessibility: Accessibility{Name: rcptText()}, OnClicked: func() { toggleReceipts() }},
 			PushButton{AssignTo: &keepBtn, Text: keepText(), Visible: false, Accessibility: Accessibility{Name: keepText()}, OnClicked: func() { toggleKeep() }},
 			PushButton{AssignTo: &statBtn, Text: "Estados", Visible: false, Accessibility: Accessibility{Name: "Estados"}, OnClicked: func() { showStatuses() }},
@@ -3521,7 +3550,7 @@ func main() {
 			return
 		}
 		mw.SetFont(f)
-		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, pairBtn} {
+		for _, w := range []walk.Window{chatLB, msgLB, input, phoneEdit, codeEdit, chatsLbl, msgsLbl, inLbl, pairLbl, phoneLbl, codeLbl, status, sendBtn, attBtn, reactBtn, speedBtn, callBtn, updBtn, newBtn, memBtn, menChatBtn, arcBtn, syncBtn, statBtn, rcptBtn, keepBtn, filtBtn, pairBtn} {
 			w.SetFont(f)
 		}
 	}
